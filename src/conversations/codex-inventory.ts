@@ -21,7 +21,10 @@ export interface CodexDatabaseSchema {
   tables: CodexTableSchema[];
 }
 
-type CodexDatabaseKey = Exclude<keyof CodexMetadataPaths, "sessionIndex" | "historyFile" | "globalStateFiles">;
+// 全域狀態資料庫為 settings 鍵值表，不屬於 thread_id 資料表型 schema。
+type CodexDatabaseKey = Exclude<
+  keyof CodexMetadataPaths, "sessionIndex" | "historyFile" | "globalStateFiles" | "globalStateDatabase"
+>;
 const threadTables = (names: string[]): CodexTableSchema[] => names.map((name) => ({ name, idColumns: ["thread_id"] }));
 const memoryTables: CodexTableSchema[] = [
   ...threadTables(["stage1_outputs"]),

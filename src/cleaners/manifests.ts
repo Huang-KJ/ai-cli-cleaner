@@ -32,6 +32,10 @@ export const manifests: CleanerManifest[] = [
     preservedPaths: [
       "~/.codex/.codex-global-state.json",
       "~/.codex/.codex-global-state.json.bak",
+      "~/.codex/.codex-global-state.sqlite",
+      "~/.codex/.codex-global-state.sqlite-wal",
+      "~/.codex/.codex-global-state.sqlite-shm",
+      "~/.codex/.codex-global-state.sqlite-journal",
       "~/.codex/AGENTS.md",
       "~/.codex/agents",
       "~/.codex/auth.json",

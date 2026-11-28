@@ -7,6 +7,8 @@ export interface CodexMetadataPaths {
   sessionIndex: string;
   historyFile?: string;
   globalStateFiles?: string[];
+  // App 由 .codex-global-state.json 遷移而來的 settings 資料庫；兩者可能並存。
+  globalStateDatabase?: string;
   threadHistoryDatabase?: string;
   logsDatabase?: string;
   goalsDatabase?: string;
@@ -46,6 +48,7 @@ export function getCodexMetadataPaths(home: string, options: CodexMemoryOptions 
       path.join(root, ".codex-global-state.json"),
       path.join(root, ".codex-global-state.json.bak")
     ],
+    globalStateDatabase: path.join(root, ".codex-global-state.sqlite"),
     threadHistoryDatabase: path.join(root, "thread_history_1.sqlite"),
     logsDatabase: path.join(root, "logs_2.sqlite"),
     goalsDatabase: path.join(root, "goals_1.sqlite"),
@@ -70,6 +73,7 @@ export function codexMetadataFiles(paths: Partial<CodexMetadataPaths>): string[]
     paths.sessionIndex,
     paths.historyFile,
     ...(paths.globalStateFiles ?? []),
+    paths.globalStateDatabase,
     paths.threadHistoryDatabase,
     paths.logsDatabase,
     paths.goalsDatabase,

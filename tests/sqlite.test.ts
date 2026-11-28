@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
-import { columnNames, tableExists, tableNames, withSqliteTransaction } from "../src/conversations/sqlite.js";
+import {
+  columnNames, protectSqliteRewrite, protectSqliteUpdates, tableExists, tableNames, withSqliteTransaction
+} from "../src/conversations/sqlite.js";
 
 describe("shared SQLite mechanisms", () => {
   it("commits synchronous results and rolls back changes when the operation fails", () => {
@@ -60,6 +62,58 @@ describe("shared SQLite mechanisms", () => {
       expect(tableExists(database, 'table"name')).toBe(true);
       expect(tableExists(database, "missing")).toBe(false);
       expect(columnNames(database, 'table"name')).toEqual(new Set(['column"name']));
+    } finally { database.close(); }
+  });
+
+  it("allows selected rows to change in place but rejects added, removed, or unselected changes", () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      database.exec("CREATE TABLE settings (key TEXT, value TEXT); INSERT INTO settings VALUES ('target', 'old'), ('other', 'keep')");
+      const selected = (table: string, row: Record<string, unknown>) => table === "settings" && row.key === "target";
+      const check = (change: string): void => {
+        const assertRetained = protectSqliteUpdates(database, selected);
+        database.exec("SAVEPOINT probe");
+        try {
+          database.exec(change);
+          assertRetained();
+        } finally { database.exec("ROLLBACK TO probe; RELEASE probe"); }
+      };
+      expect(() => check("UPDATE settings SET value = 'new' WHERE key = 'target'")).not.toThrow();
+      expect(() => check("INSERT INTO settings VALUES ('target', 'duplicate')")).toThrow(/Row count in settings changed/);
+      expect(() => check("DELETE FROM settings WHERE key = 'target'")).toThrow(/Row count in settings changed/);
+      expect(() => check("UPDATE settings SET value = 'changed' WHERE key = 'other'")).toThrow(/Unselected data in settings changed/);
+      expect(() => check("UPDATE settings SET key = 'moved' WHERE key = 'target'")).toThrow(/Unselected data in settings changed/);
+      expect(() => check("UPDATE settings SET key = 'other' WHERE key = 'target'")).toThrow(/settings changed; update canceled/);
+      expect(() => check("CREATE TABLE extra (value TEXT)")).toThrow(/Database tables changed/);
+    } finally { database.close(); }
+  });
+
+  it("protects combined rewrites: updated rows keep the expected value and deleted rows disappear", () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      database.exec(`CREATE TABLE settings (key TEXT, value TEXT);
+        INSERT INTO settings VALUES ('update', 'old'), ('delete', 'gone'), ('other', 'keep')`);
+      const target = (table: string, row: Record<string, unknown>) =>
+        table !== "settings" ? undefined : row.key === "update" ? "update" as const : row.key === "delete" ? "delete" as const : undefined;
+      const check = (change: string): void => {
+        const assertRetained = protectSqliteRewrite(database, target, (_table, row) => row.value === "new");
+        database.exec("SAVEPOINT probe");
+        try {
+          database.exec(change);
+          assertRetained();
+        } finally { database.exec("ROLLBACK TO probe; RELEASE probe"); }
+      };
+      const rewrite = "UPDATE settings SET value = 'new' WHERE key = 'update'; DELETE FROM settings WHERE key = 'delete';";
+      expect(() => check(rewrite)).not.toThrow();
+      expect(() => check("DELETE FROM settings WHERE key IN ('update', 'delete')")).toThrow(/Row count in settings changed/);
+      expect(() => check("UPDATE settings SET value = 'new' WHERE key = 'update'")).toThrow(/Deleted data remains in settings/);
+      expect(() => check("UPDATE settings SET value = 'wrong' WHERE key = 'update'; DELETE FROM settings WHERE key = 'delete';"))
+        .toThrow(/Rewritten data in settings does not match/);
+      expect(() => check(`${rewrite} UPDATE settings SET value = 'changed' WHERE key = 'other';`))
+        .toThrow(/Unselected data in settings changed/);
+      expect(() => check(`${rewrite} INSERT INTO settings VALUES ('extra', 'row');`)).toThrow(/Unselected data in settings changed/);
+      expect(() => check(`${rewrite} INSERT INTO settings VALUES ('update', 'new');`)).toThrow(/Row count in settings changed/);
+      expect(() => check(`${rewrite} CREATE TABLE extra (value TEXT);`)).toThrow(/Database tables changed/);
     } finally { database.close(); }
   });
 });
