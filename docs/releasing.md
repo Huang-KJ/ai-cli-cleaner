@@ -52,6 +52,8 @@ A published name/version cannot be reused with different bytes. Verify the regis
 
 ## Publication review
 
+Before copying the notes into a Draft Release, check the CI run for that tag or commit. Include a CI result in the public notes only after verifying the reported jobs, platforms, and Node.js versions. Link to the run when reporting the result.
+
 Review source and package contents for private data, credentials, conversations, raw databases, unredacted logs, personal paths, and local reports. Review any Git history, source archives, Actions logs/artifacts, discussions, and release assets that will become public; `.gitignore` and the package allowlist do not remove previously tracked content. Preserve valid attribution and native provenance.
 
 Confirm that [private vulnerability reporting](https://github.com/Huang-KJ/ai-cli-cleaner/security/advisories/new) works and the maintainer receives reports. Keep sensitive security findings out of public issues. Repository visibility changes and publication follow the maintainer's authorization; do not announce an unavailable package, release, or update route.
