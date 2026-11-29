@@ -2,10 +2,11 @@ import { Command, CommanderError } from "commander";
 import { getProviderName as providerName, manifests, parseTargets } from "./cleaners/manifests.js";
 import type { CleanPlan } from "./cleaners/plan.js";
 import type { ProviderId } from "./cleaners/types.js";
-import type {
-  ConversationDeleteResult,
-  ConversationDiscovery,
-  ConversationRecord
+import {
+  PreflightChangeError,
+  type ConversationDeleteResult,
+  type ConversationDiscovery,
+  type ConversationRecord
 } from "./conversations/types.js";
 import type { OperationInspection, OperationSummary } from "./recovery/operations.js";
 import { displayJson, displayText, formatBytes } from "./ui/display.js";
@@ -38,7 +39,13 @@ export interface CliDependencies {
   log: (message: string) => void;
   warn: (message: string) => void;
   error: (message: string) => void;
+  sleep?: (ms: number) => Promise<void>;
 }
+
+// clean 準備階段遇到外部變動時的重試間隔；總嘗試次數為間隔數加一。
+const retryDelays = [1500, 3000];
+
+const changeGuidance = `Cleanup stopped after ${retryDelays.length + 1} checks: another program opened or changed this data while it was being checked. Common causes are usage monitors that launch agents on their own, such as CodexBar, and terminal plugins that restart agents automatically. Quit them, then run the command again. No original data was deleted.`;
 
 export async function runCli(
   argv: string[],
@@ -61,6 +68,7 @@ export async function runCli(
   };
   const program = new Command();
   const assertPlatform = dependencies.assertSupportedPlatform ?? assertSupportedPlatform;
+  const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const requireTerminal = (message: string): void => {
     if (!(dependencies.isInteractive?.() ?? Boolean(process.stdin.isTTY && process.stderr.isTTY))) {
       throw new Error(message);
@@ -95,7 +103,8 @@ export async function runCli(
       dependencies.log(`Agents: ${targets.join(", ")}`);
       dependencies.log(memoryNotice(options.includeMemories));
       if (!options.verbose) dependencies.log(options.dryRun ? "Details: add --verbose." : "Details: add --verbose; use --dry-run to preview.");
-      if (options.forceStop && !options.dryRun) {
+      const stopping = options.forceStop && !options.dryRun;
+      if (stopping) {
         if (!options.yes && !await dependencies.confirm({
           message: `Stop selected agents?${stopImpact(targets)}`
         })) {
@@ -110,7 +119,29 @@ export async function runCli(
       if (!options.dryRun) await dependencies.assertAgentsStopped(targets);
       if (options.verbose) dependencies.log(`Cleanup scope: ${cleanScope(targets, options.includeMemories)}`);
       dependencies.log("Checking cleanup data…");
-      const plan = await dependencies.prepareClean(targets, { includeMemories: options.includeMemories });
+      const prepare = async (): Promise<CleanPlan | undefined> => {
+        for (let attempt = 1; ; attempt++) {
+          try {
+            // 每次都從頭完整準備，不沿用前次清冊或中間結果。
+            return await dependencies.prepareClean(targets, { includeMemories: options.includeMemories });
+          } catch (error) {
+            // dry-run 不停止也不檢查代理，變動可能來自使用者自己的代理，維持原行為。
+            if (!(error instanceof PreflightChangeError) || options.dryRun) throw error;
+            if (attempt > retryDelays.length) {
+              fail(error);
+              dependencies.error(changeGuidance);
+              return undefined;
+            }
+            dependencies.log(`Cleanup data changed during checks; ${stopping ? "stopping agents and " : ""}checking again (${attempt + 1}/${retryDelays.length + 1})…`);
+            await sleep(retryDelays[attempt - 1]!);
+            // 重試前重新確認代理狀態；未授權停止時代理在執行中即照既有訊息中止。
+            if (stopping) await dependencies.stopAgents(targets);
+            await dependencies.assertAgentsStopped(targets);
+          }
+        }
+      };
+      const plan = await prepare();
+      if (!plan) return;
       const entries = plan.entries.filter((entry) => entry.exists);
       if (!entries.length && plan.operations.length === 0) {
         dependencies.log("No conversation data to clean up.");

@@ -4,7 +4,7 @@ import path from "node:path";
 import type { TrashFn } from "../cleaners/clean.js";
 import { createMetadataPlan, type MetadataPlan, type MetadataPlanResult } from "./metadata-plan.js";
 import { validateCodexRolloutPath, validateExactStoragePath } from "./owned-paths.js";
-import { assertConversationId } from "./types.js";
+import { assertConversationId, PreflightChangeError } from "./types.js";
 import { createPathWalkBudget, pathExists, readDirectoryBounded } from "../fs/paths.js";
 import {
   assertKnownCodexDatabases, codexMetadataFiles, getCodexMetadataPaths, scopeCodexMetadata,
@@ -112,7 +112,11 @@ export async function prepareCodexConversationMetadata(
   ], root, home, { allowShmBookkeeping: true });
   // 共用 residual 驗證已檢查 state/app schema，且僅開啟私有資料庫副本。
   const residual = await readCodexResidualIds(home, sourcePaths, options);
-  if (residual.disabledReason) throw new Error(residual.warnings.join("\n"));
+  if (residual.disabledReason) {
+    // 僅因讀取期間外部變動而失敗時保留可重試分類，訊息不變。
+    const message = residual.warnings.join("\n");
+    throw residual.changedOnly ? new PreflightChangeError(message) : new Error(message);
+  }
   const ids = new Set(residual.ids);
   for (const file of [sourcePaths.sessionIndex, sourcePaths.historyFile]) {
     if (!file || !(await pathExists(file))) continue;

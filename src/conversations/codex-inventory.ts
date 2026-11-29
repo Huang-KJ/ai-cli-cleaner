@@ -3,7 +3,7 @@ import { scopeCodexMetadata, type CodexMetadataPaths, type CodexMemoryOptions } 
 import { toError } from "./metadata-values.js";
 import { validateExactStoragePath } from "./owned-paths.js";
 import { columnNames, quoteIdentifier as quote, tableNames } from "./sqlite.js";
-import { assertConversationId } from "./types.js";
+import { assertConversationId, PreflightChangeError } from "./types.js";
 import { withPrivateReadDatabase } from "./metadata-safety.js";
 
 export interface CodexTableSchema {
@@ -91,12 +91,16 @@ export async function readCodexResidualIds(
   ids: string[];
   warnings: string[];
   disabledReason?: string;
+  // 所有問題皆為預檢期間的外部變動時為 true，呼叫端可改丟可重試錯誤。
+  changedOnly: boolean;
 }> {
   const root = path.join(home, ".codex");
   const scoped = scopeCodexMetadata(paths, options);
   const ids = new Set<string>();
   const warnings: string[] = [];
+  let changedOnly = true;
   const addIssue = (file: string, error: unknown): void => {
+    if (!(error instanceof PreflightChangeError)) changedOnly = false;
     warnings.push(`Codex: cannot fully validate conversation index ${file}; deletion disabled: ${toError(error).message}`);
   };
   for (const [key, spec] of codexDatabaseEntries) {
@@ -142,5 +146,6 @@ export async function readCodexResidualIds(
       });
     } catch (error) { addIssue(file, error); }
   }
-  return { ids: [...ids], warnings: [...new Set(warnings)], disabledReason: warnings[0] };
+  return { ids: [...ids], warnings: [...new Set(warnings)], disabledReason: warnings[0],
+    changedOnly: warnings.length > 0 && changedOnly };
 }

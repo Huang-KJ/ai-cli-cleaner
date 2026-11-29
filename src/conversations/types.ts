@@ -53,6 +53,14 @@ export interface DeletionFailureDetails {
 
 export type DeletionError = Error & DeletionFailureDetails;
 
+// 預檢期間一般檔案遭外部程式改寫或替換；從頭重新準備可能通過。連結、型別與權限變動不屬於此類。
+export class PreflightChangeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PreflightChangeError";
+  }
+}
+
 export interface ConversationDeleteFailure extends DeletionFailureDetails {
   conversation: ConversationRecord;
   error: Error;

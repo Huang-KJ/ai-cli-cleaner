@@ -8,7 +8,7 @@ import path from "node:path";
 import { containsPath, getCanonicalPath, pathExists } from "../fs/paths.js";
 import { createTemporaryDirectory, discardTemporary } from "../fs/temporary.js";
 import type { TrashFn } from "../cleaners/clean.js";
-import type { DeletionError, DeletionFailureDetails } from "./types.js";
+import { PreflightChangeError, type DeletionError, type DeletionFailureDetails } from "./types.js";
 import { claimPaths, snapshotClaimIdentity } from "../fs/claims.js";
 
 type MetadataKind = "sqlite" | "json" | "jsonl";
@@ -243,7 +243,10 @@ async function copyMetadataInventory(
       const expected = entry.identity;
       if (!initial.isFile() || initial.dev !== expected.device || initial.ino !== expected.inode ||
         initial.nlink !== expected.nlink || initial.size !== expected.sizeBytes || initial.mtimeMs !== expected.modifiedMs) {
-        throw new Error(`Metadata changed while preparing a private copy: ${entry.path}`);
+        const message = `Metadata changed while preparing a private copy: ${entry.path}`;
+        // 僅同裝置一般檔案的內容或 inode 變動可重試；連結數、型別與裝置變動維持一般錯誤。
+        throw initial.isFile() && initial.dev === expected.device && initial.nlink === expected.nlink
+          ? new PreflightChangeError(message) : new Error(message);
       }
       const output = await fs.open(copies.get(entry.path)!, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
       const digest = createHash("sha256");
@@ -261,7 +264,8 @@ async function copyMetadataInventory(
       const final = await input.stat();
       if (final.size !== initial.size || final.mtimeMs !== initial.mtimeMs || final.nlink !== initial.nlink ||
         (entry.digest !== undefined && digest.digest("hex") !== entry.digest)) {
-        throw new Error(`Metadata contents changed while preparing a private copy: ${entry.path}`);
+        const message = `Metadata contents changed while preparing a private copy: ${entry.path}`;
+        throw final.nlink === initial.nlink ? new PreflightChangeError(message) : new Error(message);
       }
     } finally { await input.close(); }
   }
@@ -533,7 +537,10 @@ async function assertEntryUnchanged(
     if (!sqliteSidecar.test(entry.path)) {
       if (Boolean(entry.identity) !== Boolean(stat) ||
         (entry.identity && stat && (stat.dev !== entry.identity.device || stat.ino !== entry.identity.inode))) {
-        throw new Error(`SQLite database identity changed; rescan: ${entry.path}`);
+        const message = `SQLite database identity changed; rescan: ${entry.path}`;
+        // 跨裝置代表掛載結構改變，不重試；出現、消失或同裝置替換才可重試。
+        throw entry.identity && stat && stat.dev !== entry.identity.device
+          ? new Error(message) : new PreflightChangeError(message);
       }
     }
     return;
@@ -544,7 +551,11 @@ async function assertEntryUnchanged(
     if (!entry.identity || !stat || stat.isSymbolicLink() || !stat.isFile() ||
       stat.dev !== entry.identity.device || stat.ino !== entry.identity.inode ||
       stat.size !== entry.identity.sizeBytes || stat.mode !== entry.identity.mode) {
-      throw new Error(`SQLite SHM identity changed after preflight; rescan: ${entry.path}`);
+      const message = `SQLite SHM identity changed after preflight; rescan: ${entry.path}`;
+      // 代理重建 SHM 會產生新 inode 或改變大小；符號連結、非一般檔案、跨裝置與同物件權限變動不重試。
+      const structural = stat !== undefined && (stat.isSymbolicLink() || !stat.isFile() || (entry.identity !== undefined &&
+        (stat.dev !== entry.identity.device || (stat.ino === entry.identity.inode && stat.mode !== entry.identity.mode))));
+      throw structural ? new Error(message) : new PreflightChangeError(message);
     }
     return;
   }
@@ -559,18 +570,23 @@ async function assertEntryUnchanged(
   if ((inventory.liveSqlite || inventory.privateCopies) && !entry.identity && stat?.isFile() && stat.size === 0 &&
     sqliteWriteAheadLog.test(entry.path)) return;
   if (!entry.identity && stat) {
-    throw new Error(`Metadata appeared after preflight; rescan: ${entry.path}`);
+    const message = `Metadata appeared after preflight; rescan: ${entry.path}`;
+    throw stat.isFile() ? new PreflightChangeError(message) : new Error(message);
   }
   if (entry.identity && !stat) {
-    throw new Error(`Metadata disappeared after preflight; rescan: ${entry.path}`);
+    throw new PreflightChangeError(`Metadata disappeared after preflight; rescan: ${entry.path}`);
   }
   if (entry.identity && stat) {
     const changed = stat.isSymbolicLink() || !stat.isFile() ||
       stat.dev !== entry.identity.device || stat.ino !== entry.identity.inode ||
       stat.mtimeMs !== entry.identity.modifiedMs || stat.size !== entry.identity.sizeBytes;
-    if (changed) throw new Error(`Metadata changed after preflight; rescan: ${entry.path}`);
+    if (changed) {
+      const message = `Metadata changed after preflight; rescan: ${entry.path}`;
+      throw stat.isSymbolicLink() || !stat.isFile() || stat.dev !== entry.identity.device
+        ? new Error(message) : new PreflightChangeError(message);
+    }
     if (entry.digest !== undefined && await hashFile(entry.path) !== entry.digest) {
-      throw new Error(`Metadata contents changed after preflight; rescan: ${entry.path}`);
+      throw new PreflightChangeError(`Metadata contents changed after preflight; rescan: ${entry.path}`);
     }
   }
 }

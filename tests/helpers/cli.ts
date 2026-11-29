@@ -23,6 +23,8 @@ export function createCliTestFixture(overrides: Partial<CliDependencies> = {}) {
     log: (message) => { logs.push(message); output.push(message); },
     warn: (message) => { warnings.push(message); output.push(message); },
     error: (message) => { errors.push(message); output.push(message); },
+    // 測試不實際等待重試間隔。
+    sleep: vi.fn(async () => {}),
     ...overrides
   };
   return { dependencies, logs, warnings, errors, output };

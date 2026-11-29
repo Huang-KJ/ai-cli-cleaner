@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CleanPlan } from "../src/cleaners/plan.js";
 import { manifests } from "../src/cleaners/manifests.js";
-import type { ConversationRecord } from "../src/conversations/types.js";
+import { PreflightChangeError, type ConversationRecord } from "../src/conversations/types.js";
 import { createCliTestFixture, runCliCommand } from "./helpers/cli.js";
 
 function fixture() {
@@ -473,5 +473,131 @@ describe("public beta CLI guards", () => {
     expect(await command(["conversations", "--target", "codex", "--timezone", "Invalid/Zone"], bad.deps)).toBe(1);
     expect(bad.events).toEqual([]);
     expect(bad.output.join("\n")).toContain("time zone");
+  });
+});
+
+describe("bulk cleanup preflight change retry", () => {
+  const changed = "SQLite SHM identity changed after preflight; rescan: /fixture/.codex/state_5.sqlite-shm";
+
+  function retryFixture(failures: number, error: () => Error = () => new PreflightChangeError(changed)) {
+    const test = cleanFixture();
+    const events: string[] = [];
+    let attempts = 0;
+    test.dependencies.stopAgents = vi.fn(async () => { events.push("stop"); });
+    test.dependencies.assertAgentsStopped = vi.fn(async () => { events.push("guard"); });
+    test.dependencies.sleep = vi.fn(async (ms: number) => { events.push(`sleep:${ms}`); });
+    test.dependencies.prepareClean = vi.fn(async () => {
+      attempts++;
+      events.push(`prepare:${attempts}`);
+      if (attempts <= failures) throw error();
+      return test.plan;
+    });
+    test.plan.execute = vi.fn(async () => { events.push("execute"); return { deleted: test.plan.entries, failures: [] }; });
+    return { ...test, events };
+  }
+
+  it("re-stops agents and prepares from scratch after a transient change with --force-stop", async () => {
+    const test = retryFixture(1);
+    expect(await command(["clean", "--target", "codex", "--force-stop", "--yes"], test.dependencies)).toBe(0);
+    expect(test.events).toEqual([
+      "stop", "guard", "prepare:1", "sleep:1500", "stop", "guard", "prepare:2", "guard", "execute"
+    ]);
+    expect(test.logs).toContain("Cleanup data changed during checks; stopping agents and checking again (2/3)…");
+    expect(test.logs.join("\n")).toContain("Moved to Trash: 1");
+    expect(test.errors).toEqual([]);
+  });
+
+  it("only rechecks agent status before retrying without --force-stop", async () => {
+    const test = retryFixture(1);
+    expect(await command(["clean", "--target", "codex", "--yes"], test.dependencies)).toBe(0);
+    expect(test.events).toEqual(["guard", "prepare:1", "sleep:1500", "guard", "prepare:2", "guard", "execute"]);
+    expect(test.dependencies.stopAgents).not.toHaveBeenCalled();
+    expect(test.logs).toContain("Cleanup data changed during checks; checking again (2/3)…");
+  });
+
+  it("does not retry or add guidance during a dry run", async () => {
+    const test = retryFixture(1);
+    expect(await command(["clean", "--target", "codex", "--dry-run", "--force-stop"], test.dependencies)).toBe(1);
+    expect(test.events).toEqual(["prepare:1"]);
+    expect(test.errors).toEqual([changed]);
+    expect(test.logs.join("\n")).not.toContain("checking again");
+  });
+
+  it("stops at once without guidance when a retry fails with another error", async () => {
+    const test = retryFixture(0);
+    let attempts = 0;
+    test.dependencies.prepareClean = vi.fn(async () => {
+      attempts++;
+      throw attempts === 1 ? new PreflightChangeError(changed) : new Error("Unsupported metadata file format: /fixture/x");
+    });
+    expect(await command(["clean", "--target", "codex", "--yes"], test.dependencies)).toBe(1);
+    expect(test.dependencies.prepareClean).toHaveBeenCalledTimes(2);
+    expect(test.dependencies.sleep).toHaveBeenCalledOnce();
+    expect(test.plan.execute).not.toHaveBeenCalled();
+    expect(test.errors).toEqual(["Unsupported metadata file format: /fixture/x"]);
+  });
+
+  it("propagates a stopAgents failure during a retry without retrying again", async () => {
+    const test = retryFixture(1);
+    const failure = "Agents restarted or are still running; cleanup canceled. PIDs: 1";
+    let stops = 0;
+    test.dependencies.stopAgents = vi.fn(async () => {
+      stops++;
+      if (stops > 1) throw new Error(failure);
+    });
+    expect(await command(["clean", "--target", "codex", "--force-stop", "--yes"], test.dependencies)).toBe(1);
+    expect(test.dependencies.stopAgents).toHaveBeenCalledTimes(2);
+    expect(test.dependencies.prepareClean).toHaveBeenCalledOnce();
+    expect(test.plan.execute).not.toHaveBeenCalled();
+    expect(test.errors).toEqual([failure]);
+  });
+
+  it("stops after three attempts with guidance and without deleting anything", async () => {
+    const test = retryFixture(3);
+    expect(await command(["clean", "--all", "--force-stop", "--yes"], test.dependencies)).toBe(1);
+    expect(test.events.filter((event) => event.startsWith("prepare") || event.startsWith("sleep"))).toEqual([
+      "prepare:1", "sleep:1500", "prepare:2", "sleep:3000", "prepare:3"
+    ]);
+    expect(test.dependencies.stopAgents).toHaveBeenCalledTimes(3);
+    expect(test.plan.execute).not.toHaveBeenCalled();
+    expect(test.errors).toHaveLength(2);
+    expect(test.errors[0]).toBe(changed);
+    expect(test.errors[1]).toContain("another program opened or changed this data");
+    expect(test.errors[1]).toContain("CodexBar");
+    expect(test.errors[1]).toContain("terminal plugins that restart agents");
+    expect(test.errors[1]).toContain("No original data was deleted.");
+    expect(test.logs.join("\n")).not.toContain("Cleanup:");
+  });
+
+  it("does not retry other preparation errors", async () => {
+    const test = retryFixture(3, () => new Error("Refusing hard-linked SQLite metadata: /fixture/.codex/state_5.sqlite"));
+    expect(await command(["clean", "--target", "codex", "--force-stop", "--yes"], test.dependencies)).toBe(1);
+    expect(test.dependencies.prepareClean).toHaveBeenCalledOnce();
+    expect(test.dependencies.sleep).not.toHaveBeenCalled();
+    expect(test.errors).toEqual(["Refusing hard-linked SQLite metadata: /fixture/.codex/state_5.sqlite"]);
+  });
+
+  it("stops with the existing still-running message when an agent restarts before a retry", async () => {
+    const test = retryFixture(1);
+    const running = "Selected agents are still running; cleanup stopped. Close the agents or use --force-stop. Processes: codex (PID 1)";
+    let checks = 0;
+    test.dependencies.assertAgentsStopped = vi.fn(async () => {
+      checks++;
+      if (checks > 1) throw new Error(running);
+    });
+    expect(await command(["clean", "--target", "codex", "--yes"], test.dependencies)).toBe(1);
+    expect(test.dependencies.prepareClean).toHaveBeenCalledOnce();
+    expect(test.plan.execute).not.toHaveBeenCalled();
+    expect(test.errors).toEqual([running]);
+  });
+
+  it("never retries a change detected during execution", async () => {
+    const test = retryFixture(0);
+    test.plan.execute = vi.fn(async () => { throw new PreflightChangeError(changed); });
+    expect(await command(["clean", "--target", "codex", "--yes"], test.dependencies)).toBe(1);
+    expect(test.dependencies.prepareClean).toHaveBeenCalledOnce();
+    expect(test.plan.execute).toHaveBeenCalledOnce();
+    expect(test.dependencies.sleep).not.toHaveBeenCalled();
+    expect(test.errors).toEqual([changed]);
   });
 });

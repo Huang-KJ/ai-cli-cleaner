@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { prepareClean } from "../src/cleaners/plan.js";
 import {
   assertMetadataInventoryUnchanged, createMetadataInventory, rehearseMetadata, withPrivateReadDatabase
 } from "../src/conversations/metadata-safety.js";
+import { PreflightChangeError } from "../src/conversations/types.js";
 import { findOpenPaths } from "../src/fs/open-files.js";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 
@@ -157,6 +159,193 @@ describe("SQLite SHM bookkeeping preflight", () => {
       connection.close();
     }
   }, 15_000);
+});
+
+
+describe("preflight change classification", () => {
+  it("throws a retryable change error with the unchanged message when SHM gets a new inode after inventory", async () => {
+    const item = await fixture();
+    const shm = `${item.file}-shm`;
+    const held = path.join(item.home, "held-shm.bin");
+    const inventory = await createMetadataInventory([item.file], item.root, item.home, { allowShmBookkeeping: true });
+    const inode = (await fs.stat(shm)).ino;
+    await fs.rename(shm, held);
+    await fs.copyFile(held, shm);
+    expect((await fs.stat(shm)).ino).not.toBe(inode);
+    const error = await assertMetadataInventoryUnchanged(inventory).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(PreflightChangeError);
+    expect((error as Error).message).toBe(`SQLite SHM identity changed after preflight; rescan: ${shm}`);
+  });
+
+  // 每例以訊息鎖定實際命中的分支；hardlink 由既有的連結數檢查攔下。
+  it.each([
+    ["inode", true, "shm"], ["inode-mode", true, "shm"], ["size", true, "shm"], ["missing", true, "shm"],
+    ["appeared", true, "shm"], ["dangling-symlink", false, "shm"], ["fifo", false, "shm"], ["mode", false, "shm"],
+    ["hardlink", false, "link"]
+  ] as const)("classifies the SHM %s change as retryable=%s", async (kind, retryable, branch) => {
+    const item = await fixture();
+    const shm = `${item.file}-shm`;
+    const held = path.join(item.home, "held-shm.bin");
+    if (kind === "appeared") await fs.rename(shm, held);
+    const inventory = await createMetadataInventory([item.file], item.root, item.home, { allowShmBookkeeping: true });
+    if (kind === "inode" || kind === "inode-mode" || kind === "missing" || kind === "dangling-symlink" || kind === "fifo") {
+      await fs.rename(shm, held);
+    }
+    if (kind === "inode" || kind === "inode-mode" || kind === "appeared") await fs.copyFile(held, shm);
+    if (kind === "inode-mode") await fs.chmod(shm, 0o400);
+    if (kind === "dangling-symlink") await fs.symlink(path.join(item.root, "missing-shm-target"), shm);
+    if (kind === "fifo") execFileSync("/usr/bin/mkfifo", [shm]);
+    if (kind === "hardlink") await fs.link(shm, held);
+    if (kind === "size") await fs.truncate(shm, (await fs.stat(shm)).size + 1);
+    if (kind === "mode") await fs.chmod(shm, 0o400);
+    const error = await assertMetadataInventoryUnchanged(inventory).catch((caught: unknown) => caught);
+    expect((error as Error).message).toBe(branch === "shm"
+      ? `SQLite SHM identity changed after preflight; rescan: ${shm}`
+      : `SQLite metadata link count changed or is hard-linked; rescan: ${shm}`);
+    expect(error instanceof PreflightChangeError).toBe(retryable);
+  });
+
+  it("classifies a replaced live database and a same-size JSON rewrite as retryable", async () => {
+    const item = await fixture();
+    const timestamp = new Date("2026-01-01T00:00:00Z");
+    await fs.utimes(item.global, timestamp, timestamp);
+    const live = await createMetadataInventory([item.file], item.root, item.home, { liveSqlite: true });
+    const strict = await createMetadataInventory([item.global], item.root, item.home);
+    const held = path.join(item.home, "held-database.sqlite");
+    await fs.rename(item.file, held);
+    await fs.copyFile(held, item.file);
+    await fs.writeFile(item.global, JSON.stringify({ "pinned-thread-ids": ["selectee"], theme: "dark" }));
+    await fs.utimes(item.global, timestamp, timestamp);
+    const liveError = await assertMetadataInventoryUnchanged(live).catch((caught: unknown) => caught);
+    const strictError = await assertMetadataInventoryUnchanged(strict).catch((caught: unknown) => caught);
+    expect(liveError).toBeInstanceOf(PreflightChangeError);
+    expect((liveError as Error).message).toBe(`SQLite database identity changed; rescan: ${item.file}`);
+    expect(strictError).toBeInstanceOf(PreflightChangeError);
+    expect((strictError as Error).message).toBe(`Metadata contents changed after preflight; rescan: ${item.global}`);
+  });
+
+  it.each([
+    ["dangling-symlink", false, "changed"], ["fifo", false, "changed"],
+    ["appeared-dangling-symlink", false, "appeared"], ["appeared-file", true, "appeared"]
+  ] as const)("classifies a JSON %s as retryable=%s", async (kind, retryable, branch) => {
+    const item = await fixture();
+    const held = path.join(item.home, "held-global.json");
+    if (kind.startsWith("appeared")) await fs.rename(item.global, held);
+    const inventory = await createMetadataInventory([item.global], item.root, item.home);
+    if (kind === "dangling-symlink" || kind === "fifo") await fs.rename(item.global, held);
+    if (kind === "dangling-symlink" || kind === "appeared-dangling-symlink") {
+      await fs.symlink(path.join(item.root, "missing-global-target"), item.global);
+    }
+    if (kind === "fifo") execFileSync("/usr/bin/mkfifo", [item.global]);
+    if (kind === "appeared-file") await fs.copyFile(held, item.global);
+    const error = await assertMetadataInventoryUnchanged(inventory).catch((caught: unknown) => caught);
+    expect((error as Error).message).toBe(`Metadata ${branch} after preflight; rescan: ${item.global}`);
+    expect(error instanceof PreflightChangeError).toBe(retryable);
+  });
+
+  // 既有分支：硬連結由連結數檢查、live 資料庫符號連結由型別檢查攔下，皆不可重試。
+  it.each(["database-hardlink", "live-database-symlink"] as const)("keeps a %s non-retryable", async (kind) => {
+    const item = await fixture();
+    const held = path.join(item.home, "held-database.sqlite");
+    const inventory = await createMetadataInventory([item.file], item.root, item.home,
+      { liveSqlite: kind === "live-database-symlink" });
+    if (kind === "database-hardlink") await fs.link(item.file, held);
+    else {
+      await fs.rename(item.file, held);
+      await fs.symlink(path.join(item.root, "missing-database-target"), item.file);
+    }
+    const error = await assertMetadataInventoryUnchanged(inventory).catch((caught: unknown) => caught);
+    expect((error as Error).message).toBe(kind === "database-hardlink"
+      ? `SQLite metadata link count changed or is hard-linked; rescan: ${item.file}`
+      : `Metadata changed after preflight; rescan: ${item.file}`);
+    expect(error).not.toBeInstanceOf(PreflightChangeError);
+  });
+
+  it.each([
+    ["rewrite", "open", true], ["hardlink", "open", false],
+    ["rewrite", "read", true], ["hardlink", "read", false]
+  ] as const)("classifies a %s at private-copy %s as retryable=%s", async (kind, stage, retryable) => {
+    const item = await fixture();
+    const inventory = await createMetadataInventory([item.global], item.root, item.home);
+    const open = fs.open.bind(fs);
+    let changed = false;
+    const change = async (): Promise<void> => {
+      changed = true;
+      if (kind === "rewrite") await fs.appendFile(item.global, " ");
+      else await fs.link(item.global, path.join(item.home, "linked-global.json"));
+    };
+    vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      const watched = !changed && String(args[0]) === item.global;
+      if (watched && stage === "open") await change();
+      const handle = await open(...args);
+      if (watched && stage === "read") {
+        // 在首次讀取前改動，使初始 stat 一致而結束時 stat 不一致。
+        const read = handle.read.bind(handle) as (...input: unknown[]) => ReturnType<typeof handle.read>;
+        Object.assign(handle, { read: async (...input: unknown[]) => {
+          if (!changed) await change();
+          return read(...input);
+        } });
+      }
+      return handle;
+    });
+    const error = await rehearseMetadata(inventory, async () => {}).catch((caught: unknown) => caught);
+    expect(changed).toBe(true);
+    expect((error as Error).message).toBe(stage === "open"
+      ? `Metadata changed while preparing a private copy: ${item.global}`
+      : `Metadata contents changed while preparing a private copy: ${item.global}`);
+    expect(error instanceof PreflightChangeError).toBe(retryable);
+  });
+
+  it("uses an ordinary error when an SHM change is mixed with a structural Codex index problem", async () => {
+    const item = await fixture();
+    const state = path.join(item.root, "state_5.sqlite");
+    const database = new DatabaseSync(state);
+    try { database.exec("CREATE TABLE thread_turns(thread_id TEXT)"); }
+    finally { database.close(); }
+    const shm = `${item.file}-shm`;
+    const open = fs.open.bind(fs);
+    let replaced = false;
+    vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      if (!replaced && String(args[0]) === item.file) {
+        replaced = true;
+        const held = path.join(item.home, "held-shm.bin");
+        await fs.rename(shm, held);
+        await fs.copyFile(held, shm);
+      }
+      return open(...args);
+    });
+    const error = await prepareClean(["codex"], item.options).catch((caught: unknown) => caught);
+    expect(replaced).toBe(true);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(PreflightChangeError);
+    expect((error as Error).message).toContain(`${state}; deletion disabled: Missing required table threads`);
+    expect((error as Error).message).toContain(`SQLite SHM identity changed after preflight; rescan: ${shm}`);
+    expect(item.trash).not.toHaveBeenCalled();
+  });
+
+  it("keeps the retryable class when Codex bulk preparation sees an SHM replaced mid-check", async () => {
+    const item = await fixture();
+    const shm = `${item.file}-shm`;
+    const open = fs.open.bind(fs);
+    let replaced = false;
+    vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      if (!replaced && String(args[0]) === item.file) {
+        replaced = true;
+        const held = path.join(item.home, "held-shm.bin");
+        await fs.rename(shm, held);
+        await fs.copyFile(held, shm);
+      }
+      return open(...args);
+    });
+    const error = await prepareClean(["codex"], item.options).catch((caught: unknown) => caught);
+    expect(replaced).toBe(true);
+    expect(error).toBeInstanceOf(PreflightChangeError);
+    expect((error as Error).message).toBe(
+      `Codex: cannot fully validate conversation index ${item.file}; deletion disabled: SQLite SHM identity changed after preflight; rescan: ${shm}`
+    );
+    expect(item.trash).not.toHaveBeenCalled();
+    expect(JSON.parse(await fs.readFile(item.global, "utf8"))["pinned-thread-ids"]).toEqual(["selected"]);
+  });
 });
 
 async function fixture() {
