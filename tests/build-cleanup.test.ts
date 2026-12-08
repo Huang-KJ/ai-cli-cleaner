@@ -27,7 +27,7 @@ describe("recoverable build cleanup", () => {
       throw new Error("helper failure");
     } })).rejects.toThrow("helper failure");
     expect(calls).toHaveLength(1);
-    expect(calls[0]![0]).toMatch(/vendor\/macos-trash$/);
+    expect(calls[0]![0]).toMatch(process.platform === "linux" ? /vendor\/linux-helper-(?:x64|arm64)$/ : /vendor\/macos-trash$/);
     expect(calls[0]![1]).toEqual([directory]);
     expect(await fs.readFile(path.join(directory, "index.js"), "utf8")).toBe("previous build");
   });
@@ -41,6 +41,18 @@ describe("recoverable build cleanup", () => {
     await fs.symlink(target, alias);
     await expect(cleanBuild(alias)).rejects.toThrow(/symlinks are not allowed/);
     expect(await fs.readFile(path.join(target, "index.js"), "utf8")).toBe("retained");
+  });
+
+  it("accepts macOS and Linux but refuses other platforms before running a helper", async () => {
+    const root = await fixture();
+    const directory = path.join(root, "dist");
+    await fs.mkdir(directory);
+    const calls: string[][] = [];
+    const run = async (_binary: string, paths: string[]) => { calls.push(paths); };
+    await expect(cleanBuild(directory, { platform: "win32", run })).rejects.toThrow("Build cleanup only supports the macOS or Linux system Trash.");
+    expect(calls).toEqual([]);
+    await expect(cleanBuild(directory, { platform: "linux", run })).resolves.toBeUndefined();
+    expect(calls).toEqual([[directory]]);
   });
 
   it("does nothing when dist does not exist", async () => {

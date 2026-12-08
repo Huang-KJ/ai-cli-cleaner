@@ -7,16 +7,38 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { moveToSystemTrash } from "../dist/fs/trash.js";
 import { snapshotClaimIdentity } from "../dist/fs/claims.js";
+import { usePrivateTemporaryRoot } from "../dist/fs/temporary.js";
 
 if (process.argv.length !== 3 || process.argv[2] !== "--run") {
   console.error("Run node tests/verify-trash.mjs --run. The test moves only files it creates, verifies their file identity, restores them, then moves its fixture directory to the system Trash.");
   process.exit(2);
 }
-assert.equal(process.platform, "darwin", "This verification supports macOS only.");
-const trashRoot = path.join(homedir(), ".Trash");
+assert(["darwin", "linux"].includes(process.platform), "This verification supports macOS and Linux only.");
+const linux = process.platform === "linux";
+// Linux 依 FreeDesktop 規格使用 $XDG_DATA_HOME/Trash（僅接受絕對路徑），否則 ~/.local/share/Trash。
+const dataHome = process.env.XDG_DATA_HOME && path.isAbsolute(process.env.XDG_DATA_HOME)
+  ? process.env.XDG_DATA_HOME : path.join(homedir(), ".local", "share");
+const trashRoot = linux ? path.join(dataHome, "Trash", "files") : path.join(homedir(), ".Trash");
+const missing = (error) => {
+  if (error.code === "ENOENT") return undefined;
+  throw error;
+};
+// Linux 垃圾桶在第一次使用時才建立；不存在時以最近的既有上層確認所在磁碟。
+async function trashDevice() {
+  for (let current = trashRoot;; current = path.dirname(current)) {
+    const stat = await fs.stat(current).catch(missing);
+    if (stat) return stat.dev;
+    assert.notEqual(current, path.dirname(current), "Cannot locate the system Trash volume.");
+  }
+}
+async function trashEntries() {
+  return (await fs.readdir(trashRoot).catch(missing)) ?? [];
+}
+if (linux) usePrivateTemporaryRoot();
 // 先確認能定位與復原測試檔，避免搬移後才發現垃圾桶不可讀。
-assert.equal((await fs.lstat(trashRoot)).isSymbolicLink(), false);
-await fs.readdir(trashRoot);
+const trashStat = await fs.lstat(trashRoot).catch(linux ? missing : (error) => { throw error; });
+if (trashStat) assert.equal(trashStat.isSymbolicLink(), false);
+if (trashStat || !linux) await fs.readdir(trashRoot);
 const root = await fs.mkdtemp(path.join(tmpdir(), "ai-cleaner-trash-check-"));
 const rootStat = await fs.lstat(root);
 const canonicalRoot = await fs.realpath(root);
@@ -43,7 +65,7 @@ async function track(file) {
 }
 
 async function locate(item) {
-  for (const name of (await fs.readdir(trashRoot)).filter((name) => name.includes(token))) {
+  for (const name of (await trashEntries()).filter((name) => name.includes(token))) {
     const candidate = path.join(trashRoot, name);
     const stat = await fs.lstat(candidate);
     if (stat.dev === item.dev && stat.ino === item.ino && stat.isFile() && !stat.isSymbolicLink()) {
@@ -63,11 +85,19 @@ async function restore(items) {
     }), false, "Restore destination must be empty.");
     await fs.rename(from, item.file);
     assert.equal(digest(await fs.readFile(item.file)), item.hash);
+    if (linux) await keepTrashInfo(from);
   }
 }
 
+// 復原後的 .trashinfo 不再對應任何檔案；移入測試目錄，最後隨目錄一起送垃圾桶，不直接刪除。
+async function keepTrashInfo(from) {
+  const info = path.join(path.dirname(trashRoot), "info", `${path.basename(from)}.trashinfo`);
+  const stat = await fs.lstat(info).catch(missing);
+  if (stat?.isFile()) await fs.rename(info, path.join(root, `restored-${randomUUID()}.trashinfo`));
+}
+
 try {
-  assert.equal((await fs.stat(root)).dev, (await fs.stat(trashRoot)).dev,
+  assert.equal((await fs.stat(root)).dev, await trashDevice(),
     "Automatic verification currently supports same-volume moves only; cross-volume behavior requires separate testing.");
   const file = path.join(root, `${token}-中文 [literal]*.jsonl`);
   await fs.writeFile(file, "synthetic fixture\n", { mode: 0o600 });
@@ -146,7 +176,7 @@ try {
       throw error;
     }), false, "The fixture directory still exists after the Trash operation.");
     const basename = path.basename(root);
-    const candidates = (await fs.readdir(trashRoot))
+    const candidates = (await trashEntries())
       .filter((name) => name.startsWith(basename) || name.startsWith(`000-${basename}`));
     for (const name of candidates) {
       const target = path.join(trashRoot, name);

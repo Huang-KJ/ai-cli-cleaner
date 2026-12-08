@@ -1,6 +1,10 @@
+import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderId } from "../src/cleaners/types.js";
-import { findRunningAgents, identifyAgent, parseAgentProcesses, stopAgents } from "../src/fs/agent-processes.js";
+import { findRunningAgents, identifyAgent, parseAgentProcesses, readProcProcesses, stopAgents } from "../src/fs/agent-processes.js";
+import { fixtureTemp, fixtureTrash, fixtureTrashSync } from "./helpers/fixture-trash.js";
 
 const psRunner = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ execFile: Object.assign(() => {
@@ -9,6 +13,8 @@ vi.mock("node:child_process", () => ({ execFile: Object.assign(() => {
   file === "/bin/ls" ? { stdout: "", stderr: "" } : psRunner(file, ...args) }) }));
 
 const started = "Mon Sep 28 12:12:14 2026";
+// 這些案例驗證 macOS 固定路徑 ps 的 ucomm 快照；Linux 改讀 procfs，且 /bin/ps 可能未安裝。
+const macOnly = it.skipIf(process.platform !== "darwin");
 function row(pid: number, ppid: number, uid: number, command: string, time = started): string {
   return `${pid} ${ppid} ${uid} ${time} ${command}`;
 }
@@ -139,6 +145,54 @@ describe("agent process detection", () => {
     expect(() => identifyAgent("/Users/fixture/.grok/bin/agentx", "grok-1.0.30-maco")).toThrow(/Cannot confirm the agent executable location/);
   });
 
+  it("recognizes npm agents under distribution-specific Node executable names", () => {
+    const npm = "/usr/lib/node_modules";
+    const scripts: [string, string][] = [
+      ["codex", `${npm}/@openai/codex/bin/codex.js`],
+      ["copilot", `${npm}/@github/copilot/npm-loader.js`],
+      ["claude", `${npm}/@anthropic-ai/claude-code/cli.js`]
+    ];
+    for (const name of ["node-22", "node-24", "nodejs", "node22", "node-22.11.0"]) {
+      for (const [provider, script] of scripts) {
+        expect(identifyAgent(`/usr/bin/${name} ${script} --resume`, name), `${name} ${provider}`).toBe(provider);
+        expect(identifyAgent(`${name} ${script}`), `${name} ${provider}`).toBe(provider);
+      }
+      // 名稱變體同樣適用 Node 腳本邊界的 fail-closed 檢查。
+      expect(() => identifyAgent(`/usr/bin/${name} /Synthetic Folder/node_modules/@openai/codex/bin/codex.js`, name))
+        .toThrow(/Cannot determine the Node agent script boundary/);
+    }
+    for (const name of ["node-gyp", "nodemon", "nodeenv", "node-red"]) {
+      expect(identifyAgent(`/usr/bin/${name} ${npm}/@openai/codex/bin/codex.js`, name), name).toBeUndefined();
+      expect(identifyAgent(`/usr/bin/${name} ${npm}/@openai/codex/bin/codex.js`), name).toBeUndefined();
+    }
+  });
+
+  it("recognizes Linux install layouts by executable name and location", () => {
+    const npm = "/home/fixture/.npm-global/lib/node_modules";
+    expect(identifyAgent(`${npm}/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex resume`, "codex")).toBe("codex");
+    expect(identifyAgent(`${npm}/@github/copilot-linux-x64/copilot --resume`, "copilot")).toBe("copilot");
+    expect(identifyAgent(`/usr/bin/node ${npm}/@github/copilot/npm-loader.js`, "node")).toBe("copilot");
+    expect(identifyAgent("opencode serve", "opencode.exe")).toBe("opencode");
+    expect(identifyAgent("/home/fixture/.opencode/bin/opencode", "opencode")).toBe("opencode");
+    expect(identifyAgent("claude --resume", "claude.exe")).toBe("claude");
+    expect(identifyAgent("/home/fixture/.local/bin/claude --resume", "2.1.337")).toBe("claude");
+    expect(identifyAgent("/usr/bin/claude-desktop --no-sandbox", "claude-desktop")).toBe("claude");
+    expect(identifyAgent("/home/fixture/.local/bin/agy", "agy")).toBe("antigravity");
+    expect(identifyAgent("/opt/Antigravity IDE/antigravity-ide --type=zygote", "antigravity-ide")).toBe("antigravity");
+    expect(identifyAgent("/usr/share/antigravity/antigravity --type=renderer", "antigravity")).toBe("antigravity");
+    expect(identifyAgent("/opt/antigravity-ide/resources/app/extensions/antigravity/bin/language_server_linux_x64 --port 1", "language_server_linux_x64")).toBe("antigravity");
+    expect(identifyAgent("/opt/antigravity/resources/bin/language_server", "language_server")).toBe("antigravity");
+    expect(identifyAgent("/opt/other/resources/bin/language_server", "language_server")).toBeUndefined();
+    expect(identifyAgent("grok", "grok-linux-x86_64")).toBe("grok");
+    expect(identifyAgent("/home/fixture/.grok/downloads/grok-linux-aarch64 chat", "grok-linux-aarch64")).toBe("grok");
+    expect(identifyAgent("/home/fixture/.grok/downloads/grok-1.0.92-linux-x86_64", "grok-1.0.92-linux-x86_64")).toBe("grok");
+    expect(identifyAgent("/home/fixture/.grok/bin/agent-host", "agent-host-1.0.92-linux-x86_64")).toBe("grok");
+    expect(identifyAgent("/tmp/agent-host", "agent-host-1.0.92-linux-x86_64")).toBeUndefined();
+    // 安裝位置未知的 ChatGPT 桌面程式只阻擋 Codex 清理，不當成可停止的已確認程序。
+    expect(() => identifyAgent("/opt/ChatGPT/chatgpt --type=renderer", "chatgpt")).toThrow(/Cannot confirm the agent executable location/);
+    expect(identifyAgent("/bin/sleep /home/fixture/.grok/downloads/grok-linux-x86_64", "sleep")).toBeUndefined();
+  });
+
   it("fails closed on ambiguous native Node boundaries and ignores script paths in arguments", () => {
     expect(identifyAgent("/usr/local/bin/node /usr/local/lib/node_modules/@openai/codex/bin/codex.js app-server", "node")).toBe("codex");
     expect(identifyAgent("/usr/local/bin/node /tmp/other.js /usr/local/lib/node_modules/@openai/codex/bin/codex.js", "node")).toBeUndefined();
@@ -150,7 +204,7 @@ describe("agent process detection", () => {
     expect(() => identifyAgent("/Synthetic Folder/bin/codex app-server", "codex")).toThrow(/Cannot confirm the agent executable location/);
   });
 
-  it("validates the process list for empty targets without identifying irrelevant agents", async () => {
+  macOnly("validates the process list for empty targets without identifying irrelevant agents", async () => {
     const output = row(300, 1, 501, "codex            /Synthetic Folder/bin/codex app-server");
     psRunner.mockReset().mockResolvedValue({ stdout: output, stderr: "" });
 
@@ -162,7 +216,7 @@ describe("agent process detection", () => {
       .rejects.toThrow("Cannot confirm the agent executable location; operation canceled.");
   });
 
-  it("finds launcher-based CLIs and the Antigravity IDE in a native snapshot", async () => {
+  macOnly("finds launcher-based CLIs and the Antigravity IDE in a native snapshot", async () => {
     // ps 只保留 16 字元會計名稱；Helper 名稱會被截成 "Antigravity IDE "。
     const native = (pid: number, accounting: string, command: string) =>
       row(pid, 1, 501, `${accounting.slice(0, 16).padEnd(16)} ${command}`);
@@ -182,7 +236,7 @@ describe("agent process detection", () => {
     ]);
   });
 
-  it("limits unconfirmed agent locations to the provider they could belong to", async () => {
+  macOnly("limits unconfirmed agent locations to the provider they could belong to", async () => {
     const unconfirmed = row(300, 1, 501, "claude           /Synthetic Folder/bin/claude --resume");
     const ambiguousNode = row(301, 1, 501, "node             /usr/local/bin/node /Synthetic Folder/node_modules/@github/copilot/dist/cli.js");
     const grok = row(302, 1, 501, "grok             /usr/local/bin/grok chat");
@@ -223,7 +277,7 @@ describe("stopAgents", () => {
     return runPs;
   }
 
-  it("stops only the matching App process in the native snapshot, not a spoofed argument", async () => {
+  macOnly("stops only the matching App process in the native snapshot, not a spoofed argument", async () => {
     const native = (pid: number, command: string, accounting: string) =>
       row(pid, 1, 501, `${accounting.padEnd(16)} ${command}`);
     const base = [native(100, "/bin/zsh", "zsh"), native(200, "/usr/local/bin/node /tmp/ai-cleaner.js", "node"),
@@ -242,7 +296,7 @@ describe("stopAgents", () => {
     expect(signal).toHaveBeenCalledExactlyOnceWith(300, "SIGTERM");
   });
 
-  it("does not stop a new process when native accounting changes, even if argv0 matches", async () => {
+  macOnly("does not stop a new process when native accounting changes, even if argv0 matches", async () => {
     const base = `${row(100, 1, 501, "zsh              /bin/zsh")}\n${row(200, 100, 501, "node             /usr/local/bin/node /tmp/ai-cleaner.js")}`;
     const app = row(300, 1, 501, "ChatGPT          /Synthetic Folder/ChatGPT.app/Contents/MacOS/ChatGPT");
     const replaced = row(300, 1, 501, "sleep            /Synthetic Folder/ChatGPT.app/Contents/MacOS/ChatGPT");
@@ -266,7 +320,7 @@ describe("stopAgents", () => {
     expect(signal).toHaveBeenCalledExactlyOnceWith(300, "SIGTERM");
   });
 
-  it("stops the selected provider while another provider has an unconfirmed location", async () => {
+  macOnly("stops the selected provider while another provider has an unconfirmed location", async () => {
     const native = (pid: number, ppid: number, accounting: string, command: string) =>
       row(pid, ppid, 501, `${accounting.padEnd(16)} ${command}`);
     const lines = [native(100, 1, "zsh", "/bin/zsh"), native(200, 100, "node", "/usr/local/bin/node /tmp/ai-cleaner.js"),
@@ -355,10 +409,81 @@ describe("stopAgents", () => {
     expect((signalFailure as Error).cause).toBe(secret);
   });
 
-  it("does not enumerate processes for empty targets and refuses non-macOS platforms", async () => {
+  it("does not enumerate processes for empty targets and refuses unsupported platforms", async () => {
     const runPs = vi.fn(async () => "");
     expect(await stopAgents([], { platform: "darwin", runPs })).toEqual({ stopped: [] });
+    expect(await stopAgents([], { platform: "linux", runPs })).toEqual({ stopped: [] });
     expect(runPs).not.toHaveBeenCalled();
-    await expect(stopAgents(["grok" as ProviderId], { platform: "linux", runPs })).rejects.toThrow(/macOS/);
+    await expect(stopAgents(["grok" as ProviderId], { platform: "win32", runPs })).rejects.toThrow("Stopping agents is only supported on macOS and Linux.");
+    await expect(findRunningAgents(["grok"], { platform: "win32", runPs })).rejects.toThrow("Agent process checks are only supported on macOS and Linux.");
+  });
+
+  it("reads Linux processes from procfs and stops only the selected agent", async () => {
+    const proc = await procTree();
+    await addProc(proc, 100, { ppid: 1, comm: "bash", cmdline: ["/bin/bash"], exe: "/usr/bin/bash" });
+    await addProc(proc, 200, { ppid: 100, comm: "node", cmdline: ["/usr/bin/node", "/tmp/ai-cleaner.js"], exe: "/usr/bin/node" });
+    await addProc(proc, 300, { ppid: 1, comm: "node", cmdline: ["/usr/bin/node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"], exe: "/usr/bin/node" });
+    await addProc(proc, 301, { ppid: 1, uid: 1001, comm: "node", cmdline: ["/usr/bin/node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"], exe: "/usr/bin/node" });
+    try {
+      await expect(findRunningAgents(["codex"], { platform: "linux", uid: 1000, procRoot: proc })).resolves.toEqual([{ pid: 300, providerId: "codex" }]);
+      const signal = vi.fn((pid: number) => { fixtureTrashSync(path.join(proc, String(pid)), { recursive: true }); });
+      await expect(stopAgents(["codex"], { platform: "linux", uid: 1000, pid: 200, procRoot: proc, signal, sleep: async () => {} }))
+        .resolves.toEqual({ stopped: [{ pid: 300, providerId: "codex" }] });
+      expect(signal).toHaveBeenCalledExactlyOnceWith(300, "SIGTERM");
+    } finally { await fixtureTrash(path.dirname(proc), { recursive: true, force: true }); }
+  });
+});
+
+// 合成 procfs：stat 的 comm 可含空白與括號，第 22 欄為 starttime。
+async function procTree(): Promise<string> {
+  const root = await fixtureTemp(path.join(tmpdir(), "ai-cleaner-proc-"));
+  await mkdir(path.join(root, "proc"));
+  return path.join(root, "proc");
+}
+
+async function addProc(proc: string, pid: number, item: { ppid: number; uid?: number; comm: string; cmdline: string[]; exe?: string; start?: number; state?: string }) {
+  const directory = path.join(proc, String(pid));
+  await mkdir(directory);
+  const rest = [item.state ?? "S", String(item.ppid), ...Array.from({ length: 17 }, () => "0"), String(item.start ?? pid * 10), "0", "0"];
+  await writeFile(path.join(directory, "stat"), `${pid} (${item.comm}) ${rest.join(" ")}\n`);
+  const uid = item.uid ?? 1000;
+  await writeFile(path.join(directory, "status"), `Name:\t${item.comm}\nPPid:\t${item.ppid}\nUid:\t${uid + 5}\t${uid}\t${uid}\t${uid}\n`);
+  await writeFile(path.join(directory, "cmdline"), item.cmdline.map((part) => `${part}\0`).join(""));
+  if (item.exe !== undefined) await symlink(item.exe, path.join(directory, "exe"));
+}
+
+describe("readProcProcesses", () => {
+  it("parses comm, effective uid, cmdline, starttime, and executable names", async () => {
+    const proc = await procTree();
+    try {
+      await addProc(proc, 10, { ppid: 1, comm: "Web (Content) x)", cmdline: ["/opt/app/bin/web", "--flag", "two words"], exe: "/opt/app/bin/web", start: 987654 });
+      await addProc(proc, 11, { ppid: 10, comm: "kworker/0:1", cmdline: [] });
+      await addProc(proc, 12, { ppid: 10, comm: "grok", cmdline: ["grok", "chat"], exe: "/home/u/.grok/downloads/grok-1.0.41-linux-x86_64 (deleted)" });
+      await addProc(proc, 13, { ppid: 10, comm: "zombie", cmdline: [], exe: "/usr/bin/zombie" });
+      // 尚未被回收的殭屍行程沿用代理名稱，但不算執行中。
+      await addProc(proc, 14, { ppid: 10, comm: "codex", cmdline: [], state: "Z" });
+      await addProc(proc, 15, { ppid: 10, comm: "codex", cmdline: [], state: "X" });
+      await mkdir(path.join(proc, "self"));
+      await writeFile(path.join(proc, "uptime"), "1 1\n");
+      const processes = await readProcProcesses(proc);
+      expect(processes.sort((a, b) => a.pid - b.pid)).toEqual([
+        { pid: 10, ppid: 1, uid: 1000, started: "987654", command: "/opt/app/bin/web --flag two words", accounting: "web" },
+        { pid: 11, ppid: 10, uid: 1000, started: "110", command: "[kworker/0:1]", accounting: "kworker/0:1" },
+        { pid: 12, ppid: 10, uid: 1000, started: "120", command: "grok chat", accounting: "grok-1.0.41-linux-x86_64" },
+        { pid: 13, ppid: 10, uid: 1000, started: "130", command: "[zombie]", accounting: "zombie" }
+      ]);
+    } finally { await fixtureTrash(path.dirname(proc), { recursive: true, force: true }); }
+  });
+
+  it("skips processes that exit while being read and rejects malformed status", async () => {
+    const proc = await procTree();
+    try {
+      await addProc(proc, 20, { ppid: 1, comm: "bash", cmdline: ["bash"], exe: "/usr/bin/bash" });
+      await mkdir(path.join(proc, "21"));
+      await expect(readProcProcesses(proc)).resolves.toHaveLength(1);
+      await mkdir(path.join(proc, "22"));
+      await writeFile(path.join(proc, "22", "stat"), "22 no-comm S 1\n");
+      await expect(readProcProcesses(proc)).rejects.toThrow("Cannot parse process status.");
+    } finally { await fixtureTrash(path.dirname(proc), { recursive: true, force: true }); }
   });
 });

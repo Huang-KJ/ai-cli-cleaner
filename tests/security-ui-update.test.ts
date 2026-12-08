@@ -8,10 +8,11 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 
-const { createTemporaryDirectory } = await vi.importActual<typeof import("../src/fs/temporary.js")>("../src/fs/temporary.js");
+const { createTemporaryDirectory, usePrivateTemporaryRoot } = await vi.importActual<typeof import("../src/fs/temporary.js")>("../src/fs/temporary.js");
 
 const roots: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((root) => fixtureTrash(root, { recursive: true, force: true })));
 });
 
@@ -52,7 +53,8 @@ describe("pinned npm workflow bootstrap", () => {
 });
 
 describe("private temporary staging", () => {
-  it.each(["parent", "ancestor", "acl"])("refuses an untrusted %s before creating preflight copies", async (kind) => {
+  // chmod +a 只存在於 macOS；其他平台只驗證 POSIX 權限案例。
+  it.each(process.platform === "darwin" ? ["parent", "ancestor", "acl"] : ["parent", "ancestor"])("refuses an untrusted %s before creating preflight copies", async (kind) => {
     const root = await fixtureTemp(path.join(tmpdir(), "ai-cleaner-temp-test-"));
     roots.push(root);
     const parent = path.join(root, "parent");
@@ -74,5 +76,52 @@ describe("private temporary staging", () => {
     expect(path.dirname(await fs.realpath(directory))).toBe(await fs.realpath(root));
     expect(info.uid).toBe(process.getuid?.());
     expect(info.mode & 0o7777).toBe(0o700);
+  });
+});
+
+describe("Linux private temporary root", () => {
+  const uid = process.getuid!();
+  async function base(mode: number): Promise<string> {
+    const root = await fixtureTemp(path.join(tmpdir(), "ai-cleaner-temp-root-"));
+    roots.push(root);
+    await fs.chmod(root, mode);
+    return root;
+  }
+
+  it("leaves macOS and an already private Linux tmpdir unchanged", async () => {
+    const root = await base(0o700);
+    vi.stubEnv("TMPDIR", "/fixture/unchanged");
+    expect(usePrivateTemporaryRoot("darwin", root)).toBeUndefined();
+    expect(usePrivateTemporaryRoot("linux", root)).toBe(await fs.realpath(root));
+    expect(process.env.TMPDIR).toBe("/fixture/unchanged");
+    expect(await fs.readdir(root)).toEqual([]);
+  });
+
+  it("uses a per-user 0700 directory inside a shared sticky tmpdir", async () => {
+    const root = await base(0o1777);
+    vi.stubEnv("TMPDIR", "/fixture/shared");
+    const expected = path.join(await fs.realpath(root), `ai-cli-cleaner-${uid}`);
+    expect(usePrivateTemporaryRoot("linux", root)).toBe(expected);
+    expect(process.env.TMPDIR).toBe(expected);
+    const info = await fs.lstat(expected);
+    expect(info.isDirectory()).toBe(true);
+    expect(info.mode & 0o7777).toBe(0o700);
+    // 既有且符合條件的目錄可重複使用。
+    expect(usePrivateTemporaryRoot("linux", root)).toBe(expected);
+  });
+
+  it.each(["mode", "symlink", "file"])("refuses an existing per-user directory with the wrong %s", async (kind) => {
+    const root = await base(0o1777);
+    vi.stubEnv("TMPDIR", "/fixture/shared");
+    const target = path.join(root, `ai-cli-cleaner-${uid}`);
+    if (kind === "mode") await fs.mkdir(target, { mode: 0o755 });
+    if (kind === "symlink") {
+      await fs.mkdir(path.join(root, "elsewhere"), { mode: 0o700 });
+      await fs.symlink(path.join(root, "elsewhere"), target);
+    }
+    if (kind === "file") await fs.writeFile(target, "");
+    if (kind === "mode") await fs.chmod(target, 0o755);
+    expect(() => usePrivateTemporaryRoot("linux", root)).toThrow(/Set TMPDIR to a private directory/);
+    expect(process.env.TMPDIR).toBe("/fixture/shared");
   });
 });

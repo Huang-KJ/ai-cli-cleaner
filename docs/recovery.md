@@ -1,6 +1,6 @@
 # Recovery and data handling
 
-AI CLI Cleaner acts on local data only. It cannot delete provider-side cloud copies. Selected files are moved to macOS Trash, and supported index updates create separate backups. Trash items and index backups serve different purposes. Recovery is manual; the tool does not promise complete restoration for every agent version or data format.
+AI CLI Cleaner acts on local data only. It cannot delete provider-side cloud copies. Selected files are moved to the system Trash (macOS Trash, or the FreeDesktop.org Trash on Linux), and supported index updates create separate backups. Trash items and index backups serve different purposes. Recovery is manual; the tool does not promise complete restoration for every agent version or data format.
 
 ## Review the scope first
 
@@ -35,15 +35,25 @@ Journals are stored in `~/.ai-cli-cleaner/operations/`, with directory permissio
 | `partial` | Some changes occurred. Preserve the current state and inspect each affected item. |
 | `incomplete` | The process was interrupted or the journal was not completed. Do not treat this as success. |
 
-Fields such as `uncertainPaths` and `possibly-partial` indicate unresolved results. A missing source path does not prove that its destination in Trash was confirmed. Inspect macOS Trash manually rather than assuming that path disappearance establishes recoverability.
+Fields such as `uncertainPaths` and `possibly-partial` indicate unresolved results. A missing source path does not prove that its destination in Trash was confirmed. Inspect the system Trash manually rather than assuming that path disappearance establishes recoverability.
 
 Inspection also lists linked private claims under `~/.ai-cli-cleaner/recovery/`. Each `claim.json` records the original `source`, its `slot` inside the claim's `original/` directory, and the claim state. The operation journal links this directory before the first source is moved. A `held`, `partial`, or interrupted `claiming` or `publishing` state requires manual inspection; preserve the whole directory and every current source. A source may have left its original location while its original bytes are still held locally and have not reached Trash.
+
+<a id="linux-trash"></a>
+
+## Linux Trash
+
+On Linux, items go to the FreeDesktop.org Trash (Trash specification 1.0). The home Trash is `$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash` when `XDG_DATA_HOME` is unset. Each item is in `files/`, and `info/<name>.trashinfo` records its path and deletion time. GNOME Files, KDE Dolphin, `gio trash --list`, and `trash-cli` read this location; on a host without a desktop environment, inspect or move items back directly in that directory.
+
+When the source is on a different filesystem from the home Trash, the item goes to that filesystem's top-level `.Trash/$uid` (if `.Trash` exists and has the sticky bit) or `.Trash-$uid`. If neither is usable, the operation fails and keeps the data; it never copies across filesystems and then deletes.
+
+As on macOS, each item is first moved into `~/.ai-cli-cleaner/recovery/<id>/original/` and then into Trash. The `Path=` line in a `.trashinfo` file therefore names that private recovery location, not the data's original location. Restoring to the original path still requires the operation record and `claim.json` described in this guide. Emptying the Trash permanently deletes its items.
 
 ## Restore manually
 
 Close the relevant agents and CLIs first. Preserve current source data, operation records, and backups before deciding what to restore. Do not overwrite a current index with an older backup: new conversations or indexes may have been created since cleanup. Archive the current state, compare times and ownership, then merge or restore the intended items manually.
 
-Files reach Trash through a private holding directory. Finder's **Put Back** may restore an item to that holding directory with its numbered slot name, rather than to the provider's original path. Use the operation's linked `claim.json` source-to-slot mapping to identify the original, verify its identity and available backup hashes, then restore it manually to the recorded `source` only after preserving any newer object there. For SQLite, inspect and restore the complete approved database and sidecar group together. A successful Trash move does not promise automatic restoration to the original provider path.
+Files reach Trash through a private holding directory. On macOS, Finder's **Put Back** may restore an item to that holding directory with its numbered slot name, rather than to the provider's original path. Use the operation's linked `claim.json` source-to-slot mapping to identify the original, verify its identity and available backup hashes, then restore it manually to the recorded `source` only after preserving any newer object there. For SQLite, inspect and restore the complete approved database and sidecar group together. A successful Trash move does not promise automatic restoration to the original provider path. A Linux file manager's restore action behaves the same way, as explained in [Linux Trash](#linux-trash).
 
 Before restoring SQLite data, preserve the current database together with its `-wal`, `-shm`, and `-journal` files and close all connections. Do not mix a main database and sidecars from different times. If an integrity or ownership check fails, preserve the evidence; changing the journal or deleting sidecars to bypass the check can make recovery harder.
 

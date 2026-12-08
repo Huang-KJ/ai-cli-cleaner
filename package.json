@@ -20,6 +20,7 @@
     "conversation-cleaner",
     "privacy",
     "macos",
+    "linux",
     "codex",
     "github-copilot",
     "antigravity",
@@ -35,7 +36,9 @@
     "dist",
     "lib/native-helper.cjs",
     "lib/claim-helper.cjs",
+    "lib/linux-helper.cjs",
     "native/claims.m",
+    "native/linux-helper",
     "lib/version.cjs",
     "vendor",
     "docs/*.md",
@@ -44,6 +47,7 @@
   ],
   "scripts": {
     "native:build": "node scripts/build-claims.mjs",
+    "native:build:linux": "node scripts/build-linux-helper.mjs",
     "clean": "node scripts/clean-build.mjs",
     "prebuild": "npm run clean",
     "build": "tsc -p tsconfig.json",
@@ -70,7 +74,12 @@
     "vitest": "^5.0.5"
   },
   "os": [
-    "darwin"
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
   ],
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || ^26.0.0",

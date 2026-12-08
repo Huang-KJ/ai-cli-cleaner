@@ -89,7 +89,8 @@ describe("release packaging validation", () => {
     } finally { fixtureTrashSync(scratch, { recursive: true, force: true }); }
   }, 25_000);
 
-  it("blocks an unapproved audit before building or replacing release artifacts", () => {
+  // 打包流程僅允許在 macOS 執行；其他平台會先因平台檢查停止，無法到達稽核步驟。
+  it.skipIf(process.platform !== "darwin")("blocks an unapproved audit before building or replacing release artifacts", () => {
     const previousRelease = releaseSnapshot();
     const scratch = fixtureTempSync(join(tmpdir(), "ai-cleaner-release-audit-"));
     const marker = join(scratch, "build-started");

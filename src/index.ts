@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
+import { usePrivateTemporaryRoot } from "./fs/temporary.js";
 import { moveToSystemTrash } from "./fs/trash.js";
 import { listOperations, inspectOperation, withOperation, wrapOperationTrash } from "./recovery/operations.js";
 import { runDoctor } from "./doctor.js";
@@ -12,6 +13,14 @@ import {
   selectConversationAgent,
   selectConversations
 } from "./ui/conversation-prompts.js";
+
+// 必須在任何 tmpdir() 使用之前切換到私有暫存根目錄。
+try {
+  usePrivateTemporaryRoot();
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
 
 const packageMetadata = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8")

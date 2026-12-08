@@ -18,12 +18,57 @@ describe("macOS minimum supported version", () => {
     expect(getPlatformSupport("darwin", kernelRelease).supported).toBe(false);
   });
 
-  it("rejects non-Darwin platforms even when the version string meets the minimum", () => {
-    expect(getPlatformSupport("linux", "25.6.0").supported).toBe(false);
+  it("rejects unsupported platforms even when the version string meets the minimum", () => {
+    const support = getPlatformSupport("win32", "25.6.0", "x64");
+    expect(support.supported).toBe(false);
+    expect(support.message).toBe("macOS 26 or later, or Linux (kernel 4.18 or later, x64 or arm64), is required.");
+  });
+
+  it("keeps the Darwin result independent of the architecture argument", () => {
+    expect(getPlatformSupport("darwin", "25.6.0", "x64")).toEqual(getPlatformSupport("darwin", "25.6.0", "arm64"));
+    expect(getPlatformSupport("darwin", "25.6.0", "ia32").supported).toBe(true);
   });
 
   it("uses the supplied environment and returns a readable error", () => {
     expect(() => assertSupportedPlatform("darwin", "24.6.0")).toThrow("macOS 26");
     expect(() => assertSupportedPlatform("darwin", "25.6.0")).not.toThrow();
+  });
+});
+
+describe("Linux minimum supported version", () => {
+  it.each([
+    ["6.8.0-51-generic", "x64"],
+    ["5.15.167.4-microsoft-standard-WSL2", "x64"],
+    ["4.18.0-553.el8_10.x86_64", "x64"],
+    ["6.1.0-rpi7-rpi-v8", "arm64"],
+    ["10.0.0", "arm64"]
+  ])("accepts kernel %s on %s", (kernelRelease, arch) => {
+    expect(getPlatformSupport("linux", kernelRelease, arch)).toEqual({
+      supported: true, message: `Operating system: Linux kernel ${kernelRelease} (${arch})`
+    });
+  });
+
+  it.each([["4.17.19", "x64"], ["3.10.0-1160.el7.x86_64", "x64"], ["4.9.0", "arm64"]])("rejects old kernel %s", (kernelRelease, arch) => {
+    const support = getPlatformSupport("linux", kernelRelease, arch);
+    expect(support.supported).toBe(false);
+    expect(support.message).toBe(`Linux kernel 4.18 or later on x64 or arm64 is required (current: kernel ${kernelRelease}, ${arch}).`);
+  });
+
+  it.each(["ia32", "arm", "ppc64", "s390x", "riscv64"])("rejects unsupported architecture %s", (arch) => {
+    const support = getPlatformSupport("linux", "6.8.0-51-generic", arch);
+    expect(support.supported).toBe(false);
+    expect(support.message).toContain(`current: kernel 6.8.0-51-generic, ${arch}`);
+  });
+
+  it.each(["", "unknown", "6", "v6.8.0", "-6.8"])("rejects unparseable kernel version %j", (kernelRelease) => {
+    const support = getPlatformSupport("linux", kernelRelease, "x64");
+    expect(support.supported).toBe(false);
+    expect(support.message).toMatch(/^Cannot determine the Linux kernel version\. Linux kernel 4\.18 or later on x64 or arm64 is required/);
+  });
+
+  it("passes the architecture through the assertion", () => {
+    expect(() => assertSupportedPlatform("linux", "6.8.0-51-generic", "arm64")).not.toThrow();
+    expect(() => assertSupportedPlatform("linux", "6.8.0-51-generic", "ia32")).toThrow("x64 or arm64");
+    expect(() => assertSupportedPlatform("win32", "10.0.0", "x64")).toThrow("macOS 26 or later, or Linux");
   });
 });

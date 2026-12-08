@@ -1,4 +1,5 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { moveToSystemTrash } from "./trash.js";
 import { trustedToolPath } from "./trusted-tools.js";
@@ -28,4 +29,27 @@ export async function discardTemporary(paths: string[]): Promise<void> {
     }
   }
   if (existing.length) await moveToSystemTrash(existing, new Map(existing.map((file) => [file, snapshotClaimIdentity(file)])));
+}
+
+// Linux 的 /tmp 為共用 sticky 目錄，固定名稱的 .ai-cli-cleaner 會與其他使用者衝突；
+// 改用每位使用者私有的子目錄。macOS 的 tmpdir 本來就是私有的，不做變更。
+export function usePrivateTemporaryRoot(platform: string = process.platform, base: string = tmpdir()): string | undefined {
+  if (platform !== "linux") return undefined;
+  const uid = process.getuid?.();
+  if (uid === undefined) throw new Error("Cannot identify the current user for temporary storage.");
+  const canonical = realpathSync(base);
+  const info = lstatSync(canonical);
+  if (info.isDirectory() && info.uid === uid && (info.mode & 0o022) === 0) return canonical;
+  const directory = path.join(canonical, `ai-cli-cleaner-${uid}`);
+  try {
+    mkdirSync(directory, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const created = lstatSync(directory);
+  if (!created.isDirectory() || created.isSymbolicLink() || created.uid !== uid || (created.mode & 0o7777) !== 0o700) {
+    throw new Error(`Temporary directory ${directory} must be a real directory owned by the current user with mode 700. Set TMPDIR to a private directory and try again.`);
+  }
+  process.env.TMPDIR = directory;
+  return directory;
 }

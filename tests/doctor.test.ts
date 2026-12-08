@@ -3,9 +3,10 @@ import { createCliTestFixture, runCliCommand } from "./helpers/cli.js";
 
 type Report = { ok: boolean; checks: { id: string; ok: boolean; message: string }[]; agents: { providerId: string; roots: { path: string; exists: boolean }[]; running: { pid: number; providerId: string }[] }[] };
 type Doctor = (targets: string[], options: {
-  home: string; platform: string; osRelease?: string; nodeVersion: string; nodeRange?: string; environment: NodeJS.ProcessEnv;
+  home: string; platform: string; osRelease?: string; arch?: string; nodeVersion: string; nodeRange?: string; environment: NodeJS.ProcessEnv;
   pathExists: (value: string) => Promise<boolean>;
   executableAvailable: (value: string) => Promise<boolean>;
+  procAvailable?: () => Promise<boolean>;
   findAgents: (targets: string[]) => Promise<{ pid: number; providerId: string }[]>;
 }) => Promise<Report>;
 const loadDoctor = async () => {
@@ -13,6 +14,8 @@ const loadDoctor = async () => {
   expect((module as { runDoctor?: unknown }).runDoctor).toBeTypeOf("function");
   return (module as { runDoctor: Doctor }).runDoctor;
 };
+// helper 依執行中的平台選擇；Linux 的 trash 與 claims 共用同一個 helper。
+const claimHelper = process.platform === "linux" ? /\/vendor\/linux-helper-(?:x64|arm64)$/ : /\/vendor\/macos-claims$/;
 const options = () => ({
   home: "/Users/private-name", platform: "darwin", osRelease: "25.6.0", nodeVersion: "24.15.0", environment: {},
   pathExists: async () => true,
@@ -34,9 +37,9 @@ describe("doctor read-only checks", () => {
     const checked: string[] = [];
     const report = await doctor(["codex"], { ...options(), executableAvailable: async (value) => {
       checked.push(value);
-      return !value.endsWith("/vendor/macos-claims");
+      return !claimHelper.test(value);
     } });
-    expect(checked.some((value) => value.endsWith("/vendor/macos-claims"))).toBe(true);
+    expect(checked.some((value) => claimHelper.test(value))).toBe(true);
     expect(report.checks.find((check) => check.id === "tool:claims")).toEqual({
       id: "tool:claims", ok: false, message: "Bundled claim helper: executable missing or not permitted"
     });
@@ -78,15 +81,40 @@ describe("doctor read-only checks", () => {
   it("reports missing tools, unsupported platform, and failed process checks without raw errors", async () => {
     const doctor = await loadDoctor();
     const report = await doctor(["codex"], {
-      ...options(), platform: "linux", executableAvailable: async () => false,
+      ...options(), platform: "win32", executableAvailable: async () => false,
       findAgents: async () => { throw new Error("/Users/private-name/token secret-command"); }
     });
     expect(report.ok).toBe(false);
+    expect(report.checks.find((check) => check.id === "platform")?.ok).toBe(false);
     expect(report.checks.find((check) => check.id === "tool:ps")?.ok).toBe(false);
     expect(report.checks.find((check) => check.id === "agents:codex")?.ok).toBe(false);
     expect(JSON.stringify(report)).not.toContain("private-name");
     expect(JSON.stringify(report)).not.toContain("secret-command");
   });
+  it("checks /proc instead of ps and lsof on supported Linux", async () => {
+    const doctor = await loadDoctor();
+    const linux = { ...options(), home: "/home/private-name", platform: "linux", osRelease: "6.8.0-51-generic", arch: "x64" };
+    const report = await doctor(["codex"], { ...linux, procAvailable: async () => true });
+    expect(report.ok).toBe(true);
+    expect(report.checks.find((check) => check.id === "platform")).toEqual({
+      id: "platform", ok: true, message: "Operating system: Linux kernel 6.8.0-51-generic (x64)"
+    });
+    expect(report.checks.filter((check) => check.id.startsWith("tool:")).map((check) => check.id)).toEqual(["tool:proc", "tool:trash", "tool:claims"]);
+    expect(report.checks.find((check) => check.id === "tool:proc")).toEqual({ id: "tool:proc", ok: true, message: "Process information (/proc): available" });
+    const unavailable = await doctor(["codex"], { ...linux, procAvailable: async () => { throw new Error("/home/private-name"); } });
+    expect(unavailable.ok).toBe(false);
+    expect(unavailable.checks.find((check) => check.id === "tool:proc")).toEqual({ id: "tool:proc", ok: false, message: "Process information (/proc): unavailable" });
+    expect(JSON.stringify(unavailable)).not.toContain("private-name");
+    const unsupported = await doctor(["codex"], { ...linux, osRelease: "4.15.0-213-generic", procAvailable: async () => true });
+    expect(unsupported.checks.find((check) => check.id === "platform")?.ok).toBe(false);
+  });
+
+  it.skipIf(process.platform !== "linux")("finds every bundled tool on this Linux host", async () => {
+    const { runDoctor } = await import("../src/doctor.js");
+    const report = await runDoctor([]);
+    for (const check of report.checks.filter((item) => item.id.startsWith("tool:"))) expect(check, check.id).toMatchObject({ ok: true });
+  });
+
   it("reports running PID/provider without treating missing data as unsafe", async () => {
     const doctor = await loadDoctor();
     const report = await doctor(["codex"], {

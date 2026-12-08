@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import native from "../lib/native-helper.cjs";
@@ -36,8 +37,8 @@ async function existing(file) {
 
 async function trash(files) {
   if (!files.length) return;
-  const helper = native.verifyNativeArtifact();
-  run(helper, files);
+  const { binary, args } = native.trashCommand();
+  run(binary, [...args, ...files]);
   for (const file of files) {
     if (await existing(file)) throw new Error(`Trash operation did not complete: ${file}`);
   }
@@ -59,6 +60,10 @@ async function main() {
   claims.verifyClaimArtifact();
   // 通過完整檢查後才產生可發布成品，不提供略過檢查的參數。
   run(process.execPath, ["scripts/audit-dependencies.cjs"]);
+  // 發布套件同時內含兩種 Linux 架構的 helper，打包前逐一核對雜湊。
+  const linux = createRequire(import.meta.url)("../lib/linux-helper.cjs");
+  linux.verifyLinuxHelper(undefined, "x64");
+  linux.verifyLinuxHelper(undefined, "arm64");
   run("npm", ["run", "check"]);
   const output = path.join(root, "release");
   await fs.mkdir(output, { recursive: true });

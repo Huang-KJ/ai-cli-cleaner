@@ -44,7 +44,7 @@ export async function cleanEntries(entries: ScanEntry[], options: CleanOptions):
     const classified = new Set<ScanEntry>();
     try {
       const check = await options.checkOpenPaths(group.map((entry) => entry.path));
-      if (!check.supported) throw new Error("Cannot check open-file status; ensure lsof is available, then retry.");
+      if (!check.supported) throw new Error(`Cannot check open-file status; ensure ${openFileTool()}, then retry.`);
       if (check.openPaths.length) throw new Error(`Refusing to clean open file(s): ${check.openPaths.join(", ")}`);
       await validateEntries(group);
       attempted = true;
@@ -207,4 +207,9 @@ async function findChangedSQLiteGroup(entries: ScanEntry[]): Promise<ScanEntry |
 
 function samePaths(first: string[], second: string[]): boolean {
   return first.length === second.length && first.every((item, index) => item === second[index]);
+}
+
+// Linux 以 procfs 檢查開檔狀態，macOS 使用 lsof。
+function openFileTool(): string {
+  return process.platform === "linux" ? "/proc is mounted and readable" : "lsof is available";
 }

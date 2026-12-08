@@ -40,6 +40,7 @@ const packagedFiles = [
   "vendor/macos-claims",
   "vendor/claims-provenance.json",
   "native/claims.m",
+  ...linuxHelperFiles(),
   ...compiledFiles(join(root, "src"))
 ].sort();
 
@@ -74,15 +75,17 @@ describe("package and CI contract", () => {
       allowScripts: { fsevents: false },
       type: "module",
       bin: { "ai-cleaner": "./dist/index.js" },
-      files: ["dist", "lib/native-helper.cjs", "lib/claim-helper.cjs", "native/claims.m", "lib/version.cjs", "vendor", "docs/*.md", "SECURITY.md", "CONTRIBUTING.md"],
-      os: ["darwin"],
+      files: ["dist", "lib/native-helper.cjs", "lib/claim-helper.cjs", "lib/linux-helper.cjs", "native/claims.m", "native/linux-helper", "lib/version.cjs", "vendor", "docs/*.md", "SECURITY.md", "CONTRIBUTING.md"],
+      os: ["darwin", "linux"],
+      cpu: ["x64", "arm64"],
       engines: {
         npm: ">=10 <13"
       },
       scripts: {
         prebuild: "npm run clean",
         pretest: "npm run build",
-        check: "npm run typecheck && npm test"
+        check: "npm run typecheck && npm test",
+        "native:build:linux": "node scripts/build-linux-helper.mjs"
       }
     });
     expect(packageJson).not.toHaveProperty("private");
@@ -98,7 +101,8 @@ describe("package and CI contract", () => {
           bundleDependencies: Object.keys(packageJson.dependencies),
           devDependencies: packageJson.devDependencies,
           engines: packageJson.engines,
-          os: packageJson.os
+          os: packageJson.os,
+          cpu: packageJson.cpu
         }
       }
     });
@@ -115,7 +119,11 @@ describe("package and CI contract", () => {
     ])].sort();
 
     const workflow = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8");
-    expect(workflow).toContain("os: [macos-26]");
+    expect(workflow).toContain("os: [macos-26, ubuntu-24.04]");
+    for (const runner of ["ubuntu-24.04-arm", "ubuntu-22.04"]) {
+      const version = workflow.match(new RegExp(`^[ \\t]*- os: ${runner}\\r?\\n[ \\t]+node-version: (\\d+)$`, "m"))?.[1];
+      expect(supportedNodeMajors, runner).toContain(Number(version));
+    }
     expect(workflow).toContain("runs-on: ${{ matrix.os }}");
     expect(workflow.match(/^ {4}steps:$/gm)).toHaveLength(1);
     const matrixNodeVersions = workflow
@@ -154,6 +162,18 @@ describe("package and CI contract", () => {
       expect(configured).not.toContain("npm install --global");
       expect(configured).toContain("persist-credentials: false");
     }
+    // Linux helper 的測試與重建比對使用獨立 workflow，同樣固定 action 提交並只給唯讀權限。
+    const helperWorkflow = readFileSync(join(root, ".github", "workflows", "linux-helper.yml"), "utf8");
+    expect(helperWorkflow).toContain("permissions:\n  contents: read");
+    expect(helperWorkflow).toContain("persist-credentials: false");
+    expect(helperWorkflow).toContain("go test -count=1 ./...");
+    expect(helperWorkflow).toContain("git diff --exit-code -- vendor lib/linux-helper.cjs");
+    const helperGo = helperWorkflow.match(/^[ \t]*go-version: (\S+)$/m)?.[1];
+    const helperPinned = JSON.parse(readFileSync(join(root, "vendor", "linux-helper-provenance.json"), "utf8")) as { goVersion: string };
+    expect(`go${helperGo}`).toBe(helperPinned.goVersion);
+    const helperPins = [...helperWorkflow.matchAll(/uses: [^@\s]+@([^\s#]+)/g)].map((match) => match[1]);
+    expect(helperPins).toHaveLength(3);
+    for (const pin of helperPins) expect(pin).toMatch(/^[a-f0-9]{40}$/);
     const releaseWorkflow = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8");
     expect(releaseWorkflow).toContain("group: ${{ github.workflow }}-${{ github.ref }}");
     expect(releaseWorkflow).toContain("cancel-in-progress: false");
@@ -245,8 +265,9 @@ describe("package and CI contract", () => {
     for (const directory of [npmCache, packDirectory, unpackDirectory, prefixNodeModules]) {
       mkdirSync(directory, { recursive: true });
     }
-    mkdirSync(fakeHome, { recursive: true });
-    mkdirSync(fakeTmp, { recursive: true });
+    // 家目錄與暫存目錄不可讓群組寫入；umask 002 的系統上須明確指定權限。
+    mkdirSync(fakeHome, { recursive: true, mode: 0o700 });
+    mkdirSync(fakeTmp, { recursive: true, mode: 0o700 });
 
     try {
       const packed = spawnSync(
@@ -495,6 +516,19 @@ describe("package and CI contract", () => {
     }
   }, 90_000);
 });
+
+// Linux helper 由另一組原生建置產生；依實際存在的檔案列入預期封裝清單。
+function linuxHelperFiles(): string[] {
+  const files = existsSync(join(root, "lib", "linux-helper.cjs")) ? ["lib/linux-helper.cjs"] : [];
+  files.push(...readdirSync(join(root, "vendor")).filter((name) => name.startsWith("linux-helper-")).map((name) => `vendor/${name}`));
+  const visit = (directory: string): string[] => readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const file = join(directory, entry.name);
+    if (entry.isDirectory()) return visit(file);
+    return entry.isFile() ? [relative(root, file).split(sep).join("/")] : [];
+  });
+  if (existsSync(join(root, "native", "linux-helper"))) files.push(...visit(join(root, "native", "linux-helper")));
+  return files;
+}
 
 function compiledFiles(sourceRoot: string): string[] {
   const visit = (directory: string): string[] => readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {

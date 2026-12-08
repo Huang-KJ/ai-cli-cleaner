@@ -353,7 +353,8 @@ describe("Codex auxiliary metadata-only inventory", () => {
     } finally { retained.close(); }
   });
 
-  it.each([[false, false], [true, false], [false, true], [true, true]])(
+  // /var 與 /private/var 的別名只存在於 macOS。
+  it.each(process.platform === "darwin" ? [[false, false], [true, false], [false, true], [true, true]] : [[false, false], [true, false]])(
     "removes migration records for every verified selected rollout; primary=%s alias=%s", async (primary, alias) => {
     const canonicalHome = await makeHome();
     const home = alias ? canonicalHome.replace(/^\/private(?=\/var\/)/, "") : canonicalHome;
