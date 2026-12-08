@@ -286,7 +286,8 @@ describe("Codex artifact ownership", () => {
     await expect(fs.readFile(item.paths.sessionIndex, "utf8")).resolves.toContain('"id":"alpha"');
   });
 
-  it("keeps the final ownership check correct through the /var home alias", async () => {
+  // /var -> /private/var 別名只存在於 macOS。
+  it.skipIf(process.platform !== "darwin")("keeps the final ownership check correct through the /var home alias", async () => {
     const item = await makeHome(["alpha"], false);
     const snapshot = path.join(item.root, "shell_snapshots", "alpha.beta");
     await fs.mkdir(path.dirname(snapshot), { recursive: true });

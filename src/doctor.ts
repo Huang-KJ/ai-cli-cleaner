@@ -30,11 +30,13 @@ export interface DoctorOptions {
   home?: string;
   platform?: string;
   osRelease?: string;
+  arch?: string;
   nodeVersion?: string;
   nodeRange?: string;
   environment?: NodeJS.ProcessEnv;
   pathExists?: (value: string) => Promise<boolean>;
   executableAvailable?: (value: string) => Promise<boolean>;
+  procAvailable?: () => Promise<boolean>;
   findAgents?: (targets: ProviderId[]) => Promise<StoppedAgent[]>;
 }
 
@@ -51,7 +53,7 @@ export async function runDoctor(targets: ProviderId[], options: DoctorOptions = 
   const home = options.home ?? homedir();
   const environment = options.environment ?? process.env;
   const platform = options.platform ?? process.platform;
-  const platformSupport = getPlatformSupport(platform, options.osRelease);
+  const platformSupport = getPlatformSupport(platform, options.osRelease, options.arch);
   const version = options.nodeVersion ?? process.versions.node;
   const range = options.nodeRange ?? "^22.22.2 || ^24.15.0 || ^26.0.0";
   const exists = options.pathExists ?? pathExists;
@@ -60,13 +62,27 @@ export async function runDoctor(targets: ProviderId[], options: DoctorOptions = 
     { id: "platform", ok: platformSupport.supported, message: platformSupport.message },
     { id: "node", ok: supportsNode(version, range), message: `Node.js ${version}; supported: ${range}` }
   ];
-  const tools = {
-    lsof: { label: "lsof", binary: () => systemTools.lsof },
-    ps: { label: "ps", binary: () => systemTools.ps },
+  const helpers = {
     trash: { label: "Bundled Trash helper", binary: systemTrashBinary },
     // 每次刪除都先透過 claim helper 搬入私有復原區，缺少時刪除必定失敗。
     claims: { label: "Bundled claim helper", binary: claimHelperBinary }
   };
+  const linux = platform === "linux";
+  const tools = linux ? helpers : {
+    lsof: { label: "lsof", binary: () => systemTools.lsof },
+    ps: { label: "ps", binary: () => systemTools.ps },
+    ...helpers
+  };
+  if (linux) {
+    // Linux 的行程與開檔檢查直接讀 procfs，不依賴 ps 或 lsof。
+    let ok = false;
+    try {
+      ok = await (options.procAvailable ?? procAvailable)();
+    } catch {
+      // 不回傳含路徑的系統錯誤。
+    }
+    checks.push({ id: "tool:proc", ok, message: `Process information (/proc): ${ok ? "available" : "unavailable"}` });
+  }
   for (const [name, tool] of Object.entries(tools)) {
     let ok = false;
     try {
@@ -127,6 +143,16 @@ function supportsNode(version: string, range: string): boolean {
     return Number(actual[2]) > Number(minimum[2]) ||
       Number(actual[2]) === Number(minimum[2]) && Number(actual[3]) >= Number(minimum[3]);
   });
+}
+
+async function procAvailable(): Promise<boolean> {
+  try {
+    await fs.readFile("/proc/self/stat");
+    await fs.readdir("/proc/self/fd");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function executableAvailable(value: string): Promise<boolean> {

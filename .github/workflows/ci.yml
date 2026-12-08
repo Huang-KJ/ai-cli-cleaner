@@ -21,10 +21,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26]
+        os: [macos-26, ubuntu-24.04]
         node-version: [22.22.2, 24.15.0, 26.0.0, 22, 24, 26]
         include:
           - os: macos-26-intel
+            node-version: 24
+          - os: ubuntu-24.04-arm
+            node-version: 24
+          - os: ubuntu-22.04
             node-version: 24
 
     steps:
@@ -42,7 +46,7 @@ jobs:
           echo "$RUNNER_TEMP/ai-cleaner-npm/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Record runtime and architecture
         run: |
-          sw_vers -productVersion
+          if [ "$RUNNER_OS" = "macOS" ]; then sw_vers -productVersion; else uname -sr; grep -E '^(NAME|VERSION)=' /etc/os-release; fi
           node -e 'console.log(JSON.stringify({ node: process.version, platform: process.platform, arch: process.arch }))'
           npm --version
       - run: npm ci

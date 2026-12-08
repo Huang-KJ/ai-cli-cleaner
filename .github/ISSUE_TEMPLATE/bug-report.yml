@@ -11,7 +11,7 @@ body:
     id: versions
     attributes:
       label: Environment and versions
-      description: CLI, agent, macOS, Node.js, npm versions, and CPU architecture.
+      description: CLI, agent, Node.js, and npm versions; operating system and version (macOS version, or Linux distribution and kernel version); and CPU architecture.
     validations:
       required: true
   - type: textarea

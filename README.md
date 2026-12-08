@@ -3,16 +3,16 @@
 [![CI](https://github.com/Huang-KJ/ai-cli-cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/Huang-KJ/ai-cli-cleaner/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/ai-cli-cleaner?label=npm)](https://www.npmjs.com/package/ai-cli-cleaner)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform: macOS 26+](https://img.shields.io/badge/platform-macOS%2026%2B-lightgrey.svg)](docs/compatibility.md)
+[![Platform: macOS 26+ | Linux](https://img.shields.io/badge/platform-macOS%2026%2B%20%7C%20Linux-lightgrey.svg)](docs/compatibility.md)
 [![Node.js: 22 / 24 / 26](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026-339933.svg)](docs/installation.md#requirements)
 
-Review and remove local AI agent conversations on macOS. Select individual conversations or clean an agent's local history, including supported indexes and related data. Memories are kept by default. Known sign-in, settings, MCP, skill, and plugin paths are preserved; process, open-file, path, ownership, and format checks can refuse an operation.
+Review and remove local AI agent conversations on macOS and Linux. Select individual conversations or clean an agent's local history, including supported indexes and related data. Memories are kept by default. Known sign-in, settings, MCP, skill, and plugin paths are preserved; process, open-file, path, ownership, and format checks can refuse an operation.
 
-This is beta software. Keep an independent backup, review the preview and [format limits](docs/compatibility.md), and close the selected agent before deletion. Files move to macOS Trash; supported index changes have backups and an operation journal. Recovery is manual, and Trash is not secure erasure.
+This is beta software. Keep an independent backup, review the preview and [format limits](docs/compatibility.md), and close the selected agent before deletion. Files move to the system Trash (macOS Trash, or the FreeDesktop.org Trash on Linux); supported index changes have backups and an operation journal. Recovery is manual, and Trash is not secure erasure.
 
 ## Install
 
-Requires macOS 26 or later, Node.js `^22.22.2`, `^24.15.0`, or `^26.0.0`, and npm 10, 11, or 12; the npm bundled with those Node.js versions works. Node.js and npm must already be installed.
+Requires macOS 26 or later, or Linux (kernel 4.18 or later, x64 or arm64, with `/proc` mounted), Node.js `^22.22.2`, `^24.15.0`, or `^26.0.0`, and npm 10, 11, or 12; the npm bundled with those Node.js versions works. Node.js and npm must already be installed. Linux needs no separate `lsof`, `gio`, or `trash-cli`.
 
 ```bash
 npm install --global ai-cli-cleaner@latest
@@ -54,7 +54,7 @@ ai-cleaner clean --all --include-memories --force-stop
 
 The default retains Codex's memory databases and `memories/`, Grok's `memory/`, and Claude's project and subagent memory directories. Retained memories can still contain information from deleted conversations. `conversations` also keeps memories by default; its `--include-memories` option removes only supported records attributable to the selected conversations, currently Codex database records. Shared memory files and other agents' memory stores remain intact during selected deletion. See [memory scope](docs/compatibility.md#memory-preservation) for exact paths.
 
-**Codex full cleanup also removes valid `YYYY-MM-DD` directories directly inside `~/Documents/Codex`, with everything inside them—including project source files.** It also removes that root's `.DS_Store` Finder metadata. It preserves the `Codex` root, ordinary named project directories, invalid dates, and date-named files. Selected-conversation deletion does not remove these workspaces. Full cleanup can also include attachments, voice records, goals, queues, generated images, visualizations, logs, and caches. Review the actual paths before confirming.
+**Codex full cleanup also removes valid `YYYY-MM-DD` directories directly inside `~/Documents/Codex`, with everything inside them—including project source files.** It also removes that root's `.DS_Store` Finder metadata. This is a Codex desktop App folder; the same rules apply on Linux if the folder exists. It preserves the `Codex` root, ordinary named project directories, invalid dates, and date-named files. Selected-conversation deletion does not remove these workspaces. Full cleanup can also include attachments, voice records, goals, queues, generated images, visualizations, logs, and caches. Review the actual paths before confirming.
 
 ## Supported agents
 
@@ -65,7 +65,7 @@ The default retains Codex's memory databases and `memories/`, Grok's `memory/`, 
 | Google Antigravity CLI / IDE | `antigravity` | Blocked when either shared protobuf summary is nonempty | Includes the CLI, IDE, and legacy CLI roots |
 | OpenCode | `opencode` | Supported SQLite formats | Preserves supported account/configuration data in mixed databases |
 | Grok Build CLI | `grok` | Supported sessions and indexes | Local history; memories only with `--include-memories` |
-| Claude Code | `claude` | Preview only; use full cleanup to delete | Local history, artifacts, and supported Desktop Code sidebar records; memories only with `--include-memories` |
+| Claude Code | `claude` | Preview only; use full cleanup to delete | Local history, artifacts, and supported Desktop Code sidebar records (macOS only); memories only with `--include-memories` |
 
 Support depends on storage format and ownership checks. [Compatibility](docs/compatibility.md) defines validation cases, roots, legacy storage, and refusals; desktop GUI behavior and cloud models are outside those CLI cases. When Antigravity's shared summaries block individual deletion, use its built-in `/resume` interface. OpenCode legacy JSON supports full cleanup of known conversation subdirectories, but not selected deletion.
 
@@ -89,11 +89,11 @@ Run `ai-cleaner <command> --help` for options. Conversation and recovery lists u
 
 ## Data handling and limits
 
-Cleanup acts on known local paths. It does not call provider cloud-history APIs, discover arbitrary workspaces, or search the disk. An external service syncing affected files may propagate their local deletion. Custom roots such as a different `CODEX_HOME` are refused; symbolic-link or relocated document roots are unsupported for Codex full cleanup.
+Cleanup acts on known local paths. Paths under `~/Library` and the Claude Desktop sidebar records are macOS only; on Linux the home-relative roots in [compatibility](docs/compatibility.md#default-data-roots) apply, and process and open-file checks read `/proc` instead of `ps` and `lsof`. It does not call provider cloud-history APIs, discover arbitrary workspaces, or search the disk. An external service syncing affected files may propagate their local deletion. Custom roots such as a different `CODEX_HOME` are refused; symbolic-link or relocated document roots are unsupported for Codex full cleanup.
 
 `--force-stop` requests shutdown and may close the ChatGPT/Codex or Claude desktop app when selected. `--yes` skips full-cleanup confirmation but preserves process and data checks. Open SQLite databases or sidecars, unknown formats, ambiguous ownership, and changes since discovery can block deletion; preserve the data and investigate the refusal. If certain index or database files change while `clean` is still checking them, it repeats the check from scratch, for at most three checks in total (the first check plus up to two rechecks), first stopping agents again when `--force-stop` was given or confirming they are still stopped otherwise. A dry run never rechecks, and it neither stops nor checks agents. Repeated changes usually come from a program that launches agents on its own, such as a usage monitor like CodexBar or a terminal plugin that restarts agents; quit it and run the command again. Changes detected after deletion has started are never retried. See [recovery](docs/recovery.md) for which changes are rechecked and how the extra private copies are handled.
 
-A dry run does not delete original data or stop agents. SQLite inspection uses private temporary copies, which may contain sensitive data and sidecars; those copies move to Trash afterward. Trash, backups, and journals retain data until you handle them; the tool never empties Trash or erases backups. Selected deletion follows supported IDs, owned paths, and database relationships, without inferring ownership from text mentions.
+A dry run does not delete original data or stop agents. SQLite inspection uses private temporary copies, which may contain sensitive data and sidecars; those copies move to Trash afterward. Trash, backups, and journals retain data until you handle them; the tool never empties Trash or erases backups. On Linux, Trash is the [FreeDesktop.org Trash](docs/recovery.md#linux-trash) that file managers, `gio trash`, and `trash-cli` read. Selected deletion follows supported IDs, owned paths, and database relationships, without inferring ownership from text mentions.
 
 ## Terminal and scripting
 
@@ -107,4 +107,4 @@ Exit codes are `0` for success or deliberate No/Escape cancellation, `1` for err
 
 Report reproducible bugs and feature requests through [GitHub Issues](https://github.com/Huang-KJ/ai-cli-cleaner/issues), using synthetic examples and redacted output. Keep conversations, raw databases, account identifiers, full personal paths, secrets, and complete logs out of reports. Follow the [security policy](SECURITY.md) for vulnerability disclosure.
 
-Licensed under [MIT](LICENSE). The bundled native Trash helper includes its own [MIT license](vendor/license) and [provenance](vendor/provenance.json). The project-owned claim helper has separate [source and binary provenance](vendor/claims-provenance.json).
+Licensed under [MIT](LICENSE). The bundled macOS Trash helper includes its own [MIT license](vendor/license) and [provenance](vendor/provenance.json). The project-owned macOS claim helper has separate [source and binary provenance](vendor/claims-provenance.json), and the project-owned Linux helper has its own [provenance](vendor/linux-helper-provenance.json).

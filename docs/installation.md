@@ -6,20 +6,20 @@ For the usual npm installation, start with [README](../README.md#install). This 
 
 | Component | Requirement |
 |---|---|
-| Operating system | macOS 26 or later |
-| Processor | Intel x64 or Apple Silicon arm64 |
+| Operating system | macOS 26 or later, or Linux with kernel 4.18 or later and procfs mounted at `/proc` |
+| Processor | x64 or arm64 (Intel or Apple Silicon on macOS) |
 | Node.js | `^22.22.2`, `^24.15.0`, or `^26.0.0` |
 | npm | 10, 11, or 12 for installation (the npm bundled with supported Node.js works); development and CI pin 12.2.1 |
-| System tools | Executable `/bin/ps` and `/usr/sbin/lsof` |
+| System tools | macOS: executable `/bin/ps` and `/usr/sbin/lsof`. Linux: none; `lsof`, `gio`, and `trash-cli` are not needed |
 
-Install compatible Node.js and npm versions separately, then check them before installing the CLI:
+Install compatible Node.js and npm versions separately, then check them before installing the CLI. On Linux, official Node.js binaries also require glibc 2.28 or later; the bundled helper itself is statically linked and does not depend on the system C library. WSL 2 follows the Linux requirements; WSL 1 is refused because its kernel is older than the minimum.
 
 ```bash
 node --version
 npm --version
 ```
 
-Cleanup and conversation selection, including dry-run, refuse older systems before reading conversations or stopping agents. Help, diagnostics, and read-only recovery queries remain available. See [compatibility](compatibility.md) for storage formats and validation scope.
+Cleanup and conversation selection, including dry-run, refuse unsupported systems before reading conversations or stopping agents. Help, diagnostics, and read-only recovery queries remain available. See [compatibility](compatibility.md) for storage formats and validation scope.
 
 <a id="install-from-npm"></a>
 <a id="update-an-npm-installation"></a>
@@ -87,7 +87,7 @@ ai-cleaner --version
 ai-cleaner doctor --all
 ```
 
-Continue only if verification succeeds. A checksum from the same release detects byte mismatches; it is not an independent signature or proof of authorship. The archive bundles runtime dependencies, native helpers, and documentation, so it does not need a compiler or install scripts. It excludes the development source and tests. With Node.js and npm already installed, the same installation can run offline by adding `--offline`.
+On Linux, `sha256sum -c SHA256SUMS` performs the same check. Continue only if verification succeeds. A checksum from the same release detects byte mismatches; it is not an independent signature or proof of authorship. The archive bundles runtime dependencies, native helpers, and documentation, so it does not need a compiler or install scripts. It excludes the development source and tests. With Node.js and npm already installed, the same installation can run offline by adding `--offline`.
 
 For a direct HTTPS archive URL, npm 12 requires the additional `--allow-remote=all` option for that invocation. Downloading and checking the archive first makes the verification step explicit.
 
@@ -108,4 +108,4 @@ The check sends no credentials, never runs during cleanup, and installs nothing 
 npm uninstall --global ai-cli-cleaner
 ```
 
-Uninstalling the command retains agent data, Trash items, operation journals, and recovery backups. Keep those copies while recovery is needed. If you dispose of a source checkout or optional npm tooling directory, move it to macOS Trash after confirming that no linked command still depends on it.
+Uninstalling the command retains agent data, Trash items, operation journals, and recovery backups. Keep those copies while recovery is needed. If you dispose of a source checkout or optional npm tooling directory, move it to the system Trash after confirming that no linked command still depends on it.

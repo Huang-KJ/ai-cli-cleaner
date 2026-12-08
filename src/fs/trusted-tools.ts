@@ -8,8 +8,12 @@ const execute = promisify(execFile);
 
 export const systemTools = { ps: "/bin/ps", lsof: "/usr/sbin/lsof" } as const;
 
-export function toolEnvironment(): NodeJS.ProcessEnv {
-  return { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C", HOME: userInfo().homedir };
+export function toolEnvironment(platform: string = process.platform): NodeJS.ProcessEnv {
+  const environment: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C", HOME: userInfo().homedir };
+  // FreeDesktop 垃圾桶位置取決於 XDG_DATA_HOME；規格只接受絕對路徑。
+  const data = process.env.XDG_DATA_HOME;
+  if (platform === "linux" && data && path.isAbsolute(data)) environment.XDG_DATA_HOME = data;
+  return environment;
 }
 
 // 信任錨點由呼叫端固定；權限檢查不能讓任意 PATH 候選變成可信工具。
@@ -40,7 +44,8 @@ export async function trustedToolPath(
       if (current === path.dirname(current)) break;
     }
   };
-  await inspect("/bin/ls", true);
+  const darwin = process.platform === "darwin";
+  if (darwin) await inspect("/bin/ls", true);
   const absolute = path.resolve(file);
   // 同時檢查連結所在目錄與實際目標，避免可寫的別名目錄繞過檢查。
   await inspect(absolute);
@@ -65,7 +70,9 @@ export async function trustedToolPath(
     await walk(canonical);
   }
   // macOS ACL 可在 POSIX mode 之外授予寫入權限；固定工具以唯讀方式檢查。
-  const paths = [...checked];
+  // Linux POSIX ACL 的具名使用者與群組有效權限受 mask 限制，mask 即 mode 的 group 位元，
+  // 已由上方 0o022 檢查涵蓋，因此只在 macOS 額外檢查 ACL。
+  const paths = darwin ? [...checked] : [];
   for (let offset = 0; offset < paths.length; offset += 128) {
     const { stdout, stderr } = await execute("/bin/ls", ["-lde", ...paths.slice(offset, offset + 128)], {
       env: toolEnvironment(), timeout: 10_000, maxBuffer: 1024 * 1024

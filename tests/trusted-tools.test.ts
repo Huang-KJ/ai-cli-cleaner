@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { findRunningAgents } from "../src/fs/agent-processes.js";
 import { findOpenPaths } from "../src/fs/open-files.js";
-import { trustedToolPath } from "../src/fs/trusted-tools.js";
+import { toolEnvironment, trustedToolPath } from "../src/fs/trusted-tools.js";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 
 const roots: string[] = [];
@@ -54,7 +54,8 @@ it("rejects writable tool ancestors and symlink aliases", async () => {
   await expect(fs.lstat(marker)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-it("rejects ACL write grants even when POSIX permissions are restrictive", async () => {
+// chmod +a 是 macOS ACL 語法；Linux POSIX ACL 的有效權限已由 mode 的 group 位元（mask）涵蓋。
+it.skipIf(process.platform !== "darwin")("rejects ACL write grants even when POSIX permissions are restrictive", async () => {
   const marker = await poisonedPath("npm");
   const file = path.join(path.dirname(marker), "npm");
   await promisify(execFile)("/bin/chmod", ["+a", "everyone allow write", file]);
@@ -71,4 +72,14 @@ it("rejects an intermediate symlink target in a writable directory", async () =>
   const alias = path.join(root, "alias");
   await fs.symlink(path.join(unsafe, "bridge"), alias);
   await expect(trustedToolPath(alias, "executable")).rejects.toThrow("untrusted principal");
+});
+
+it("passes only an absolute XDG_DATA_HOME to Linux helpers", () => {
+  vi.stubEnv("XDG_DATA_HOME", "/fixture/data");
+  expect(toolEnvironment("linux")).toMatchObject({ XDG_DATA_HOME: "/fixture/data", LC_ALL: "C" });
+  expect(toolEnvironment("darwin")).not.toHaveProperty("XDG_DATA_HOME");
+  vi.stubEnv("XDG_DATA_HOME", "relative/data");
+  expect(toolEnvironment("linux")).not.toHaveProperty("XDG_DATA_HOME");
+  vi.stubEnv("XDG_DATA_HOME", "");
+  expect(toolEnvironment("linux")).not.toHaveProperty("XDG_DATA_HOME");
 });

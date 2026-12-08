@@ -11,14 +11,18 @@ import { realpathSync } from "node:fs";
 import { containsPath } from "./paths.js";
 
 const execFileAsync = promisify(execFile);
-const { verifyNativeArtifact } = createRequire(import.meta.url)("../../lib/native-helper.cjs") as {
-  verifyNativeArtifact(root: string): string;
+const { trashCommand } = createRequire(import.meta.url)("../../lib/native-helper.cjs") as {
+  trashCommand(root: string): { binary: string; args: string[] };
 };
 export type TrashRunner = (binary: string, paths: string[]) => Promise<void>;
 
 // 執行前核對固定原生產物，不提供 JavaScript 垃圾桶退路。
+function systemTrashCommand(): { binary: string; args: string[] } {
+  return trashCommand(fileURLToPath(new URL("../../", import.meta.url)));
+}
+
 export function systemTrashBinary(): string {
-  return verifyNativeArtifact(fileURLToPath(new URL("../../", import.meta.url)));
+  return systemTrashCommand().binary;
 }
 
 export async function moveToSystemTrash(
@@ -26,15 +30,16 @@ export async function moveToSystemTrash(
   expected: ReadonlyMap<string, ClaimIdentity> | undefined,
   options: { platform?: string; run?: TrashRunner } = {}
 ): Promise<void> {
-  if ((options.platform ?? process.platform) !== "darwin") {
-    throw new Error("System Trash is only supported on macOS.");
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin" && platform !== "linux") {
+    throw new Error("System Trash is only supported on macOS and Linux.");
   }
   const unique = [...new Set(paths)];
   if (unique.some((file) => !path.isAbsolute(file) || path.resolve(file) === path.parse(file).root)) {
     throw new Error("Trash operations require absolute paths other than the filesystem root.");
   }
   if (unique.length === 0) return;
-  const binary = systemTrashBinary();
+  const { binary, args } = systemTrashCommand();
   if (!expected || unique.some((file) => !expected.has(file))) {
     throw new Error("System Trash requires the approved filesystem identity for every source.");
   }
@@ -45,7 +50,7 @@ export async function moveToSystemTrash(
     : unique.every((file) => containsPath(tmpdir(), file)) ? tmpdir() : homedir();
   const claim = await claimPaths(home, unique.map((file) => ({ path: file, identity: expected.get(file)! })));
   try {
-    await runTrashBatches(binary, unique.map((file) => claim.files.get(file)!), options.run ?? runTrash);
+    await runTrashBatches(binary, unique.map((file) => claim.files.get(file)!), options.run ?? ((helper, batch) => runTrash(helper, [...args, ...batch])));
     await claim.markTrashed();
   } catch (error) {
     throw Object.assign(new Error(`System Trash operation failed and may have moved some items. Check the cleanup results; no fallback .Trash directory was used. Recovery directory: ${claim.directory}`, { cause: error }), { unconfirmedTrash: true, recoveryPath: claim.directory });
@@ -63,8 +68,8 @@ export async function runTrashBatches(binary: string, paths: string[], run: Tras
   }
 }
 
-async function runTrash(binary: string, paths: string[]): Promise<void> {
-  await execFileAsync(binary, paths, {
+async function runTrash(binary: string, args: string[]): Promise<void> {
+  await execFileAsync(binary, args, {
     env: toolEnvironment(),
     timeout: 60_000,
     killSignal: "SIGKILL",

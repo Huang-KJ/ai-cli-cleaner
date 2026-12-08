@@ -23,7 +23,7 @@ const temporaryRoot = realpathSync(tmpdir());
 const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
 const executeFile = promisify(execFile);
 const native = createRequire(import.meta.url)(path.join(projectRoot, "lib/native-helper.cjs")) as {
-  verifyNativeArtifact(root: string): string;
+  trashCommand(root: string): { binary: string; args: string[] };
 };
 
 function inspectSink(directory: string): FixtureSink {
@@ -67,17 +67,17 @@ export default function setup(project: TestProject): (() => Promise<void>) | und
   project.provide("fixtureTrash", sink.path);
   if (configured) return;
 
-  process.stdout.write(`Synthetic test fixture sink: ${sink.path} (moved to macOS Trash after tests)\n`);
+  process.stdout.write(`Synthetic test fixture sink: ${sink.path} (moved to system Trash after tests)\n`);
   return async () => {
-    let binary: string;
+    let command: { binary: string; args: string[] };
     try {
       assertOwnedSinkUnchanged(sink);
-      binary = native.verifyNativeArtifact(projectRoot);
+      command = native.trashCommand(projectRoot);
     } catch (error) {
       throw new Error(`Test fixture Trash cleanup failed; inspect the original path ${sink.path}: ${errorText(error)}`, { cause: error });
     }
     try {
-      await executeFile(binary, [sink.path], { timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 });
+      await executeFile(command.binary, [...command.args, sink.path], { timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 });
     } catch (error) {
       throw new Error(`Test fixture Trash cleanup failed; inspect the original path ${sink.path}: ${errorText(error)}`, { cause: error });
     }

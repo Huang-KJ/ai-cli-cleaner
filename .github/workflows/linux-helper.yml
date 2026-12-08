@@ -1,0 +1,49 @@
+name: Linux Helper
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Linux helper 的單元測試只能在 Linux 執行；同時確認提交的執行檔可由來源逐位元重建。
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # 與 vendor/linux-helper-provenance.json 的 goVersion 一致。
+          go-version: 1.27.4
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          check-latest: true
+          package-manager-cache: false
+      - name: Vet and test the helper
+        working-directory: native/linux-helper
+        env:
+          GOTOOLCHAIN: local
+          CGO_ENABLED: "0"
+        run: |
+          go version
+          go vet ./...
+          go test -count=1 ./...
+      - name: Rebuild and compare with the committed artifacts
+        run: |
+          GO="$(command -v go)" node scripts/build-linux-helper.mjs
+          git diff --exit-code -- vendor lib/linux-helper.cjs
+          node lib/linux-helper.cjs

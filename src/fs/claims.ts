@@ -28,8 +28,8 @@ export interface PathClaim {
 }
 interface Anchor { device: string; inode: string; kind: "directory"; private?: boolean; trusted?: boolean }
 type Anchors = Record<string, Anchor>;
-const { verifyClaimArtifact } = createRequire(import.meta.url)("../../lib/claim-helper.cjs") as {
-  verifyClaimArtifact(root: string): string;
+const { claimCommand } = createRequire(import.meta.url)("../../lib/claim-helper.cjs") as {
+  claimCommand(root: string): { binary: string; args: string[] };
 };
 
 // 僅供已核准的新建私有物件；provider來源必須沿用原始計畫的身分。
@@ -63,15 +63,19 @@ function capture(directory: string, anchors: Anchors, privateRoot: string, trust
 }
 
 // 每次使用前核對固定的原生 claim 產物與來源雜湊。
+function claimHelperCommand(): { binary: string; args: string[] } {
+  return claimCommand(fileURLToPath(new URL("../../", import.meta.url)));
+}
+
 export function claimHelperBinary(): string {
-  return verifyClaimArtifact(fileURLToPath(new URL("../../", import.meta.url)));
+  return claimHelperCommand().binary;
 }
 
 async function run(request: Record<string, unknown>, directory: string): Promise<void> {
-  const binary = claimHelperBinary();
+  const { binary, args } = claimHelperCommand();
   const input = JSON.stringify(request);
   await new Promise<void>((resolve, reject) => {
-    const child = execFile(binary, [], { env: toolEnvironment(), timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => {
+    const child = execFile(binary, args, { env: toolEnvironment(), timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => {
       if (error) reject(new Error(`${stderr.trim() || "Native claim operation failed."} Recovery directory: ${directory}`, { cause: error }));
       else resolve();
     });
@@ -84,7 +88,7 @@ export async function claimPaths(
   targets: ClaimTarget[],
   options: { directory?: string } = {}
 ): Promise<PathClaim> {
-  if (process.platform !== "darwin") throw new Error("Native path claims are only supported on macOS.");
+  if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("Native path claims are only supported on macOS and Linux.");
   const canonical = realpathSync(home);
   const privateRoot = path.join(canonical, ".ai-cli-cleaner");
   const directory = options.directory

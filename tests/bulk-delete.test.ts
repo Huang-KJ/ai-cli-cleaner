@@ -330,7 +330,9 @@ describe("all-conversation deletion", () => {
     for (const check of [{ supported: true, openPaths: [file] }, { supported: false, openPaths: [] }]) {
       const expectedError = check.supported
         ? /Quit the relevant agents completely, or add --force-stop.*Open files:/
-        : /Cannot check open-file status; ensure lsof is available/;
+        : process.platform === "linux"
+          ? /Cannot check open-file status; ensure \/proc is mounted and readable and close the relevant agents/
+          : /Cannot check open-file status; ensure lsof is available and close the relevant agents/;
       await expect(prepareClean(["copilot"], { home, trash, checkOpenPaths: async () => check })).rejects.toThrow(expectedError);
     }
     expect(moved).toEqual([]);

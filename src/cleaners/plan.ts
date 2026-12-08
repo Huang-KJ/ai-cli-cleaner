@@ -48,7 +48,7 @@ export async function prepareClean(
   const checkClosed = async (): Promise<void> => {
     if (!entries.length && !metadata?.operations.length && !openCode?.operations.length && !claude?.paths.length) return;
     const check = await options.checkOpenPaths(guardPaths);
-    if (!check.supported) throw new Error("Cannot check open-file status; ensure lsof is available and close the relevant agents, then retry.");
+    if (!check.supported) throw new Error(`Cannot check open-file status; ensure ${openFileTool()} and close the relevant agents, then retry.`);
     if (check.openPaths.length) throw new Error(
       `Quit the relevant agents completely, or add --force-stop to stop the selected agents before cleanup. Open files: ${check.openPaths.join(", ")}`
     );
@@ -148,4 +148,9 @@ export async function prepareClean(
       return { deleted, failures };
     }
   };
+}
+
+// Linux 以 procfs 檢查開檔狀態，macOS 使用 lsof。
+function openFileTool(): string {
+  return process.platform === "linux" ? "/proc is mounted and readable" : "lsof is available";
 }

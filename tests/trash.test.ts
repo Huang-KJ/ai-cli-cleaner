@@ -8,6 +8,9 @@ import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { moveToSystemTrash, systemTrashBinary, runTrashBatches } from "../src/fs/trash.js";
 
+// Linux 改用架構對應的 helper；macOS 沿用固定的 macos-trash。
+const helperPattern = process.platform === "linux" ? /\/vendor\/linux-helper-(?:x64|arm64)$/ : /\/vendor\/macos-trash$/;
+
 describe("system Trash", () => {
   it("verifies the native artifact and its complete license without executing it", () => {
     const child = spawnSync(process.execPath, ["lib/native-helper.cjs"], { encoding: "utf8", timeout: 10_000 });
@@ -35,7 +38,7 @@ describe("system Trash", () => {
   });
 
   it("resolves the pinned native helper without invoking the package fallback", async () => {
-    expect(systemTrashBinary()).toMatch(/vendor\/macos-trash$/);
+    expect(systemTrashBinary()).toMatch(helperPattern);
     await access(systemTrashBinary(), constants.X_OK);
     const run = vi.fn(async () => undefined);
     await runTrashBatches(systemTrashBinary(), ["/fixture/name with spaces", "/fixture/[literal]*"], run);
@@ -63,9 +66,10 @@ describe("system Trash", () => {
         }
       });
       const { systemTrashBinary, runTrashBatches } = await import(process.argv[1]);
+      const helperPattern = new RegExp(process.argv[2]);
       const literal = "/fixture/" + "{".repeat(8192) + "literal" + "}".repeat(8192) + "[name]*.jsonl";
       const binary = systemTrashBinary();
-      assert(binary.endsWith("/vendor/macos-trash"));
+      assert(helperPattern.test(binary));
       const calls = [];
       await runTrashBatches(binary, [literal], async (target, paths) => calls.push({ target, paths }));
       assert.deepEqual(calls, [{ target: binary, paths: [literal] }]);
@@ -74,7 +78,7 @@ describe("system Trash", () => {
       await assert.rejects(import("trash"), /Forbidden glob package import/);
       assert.equal(loads.length, 0);
       console.log(JSON.stringify({ literalPassed: true, globApiBlocked: true }));
-    `, new URL("../dist/fs/trash.js", import.meta.url).href], {
+    `, new URL("../dist/fs/trash.js", import.meta.url).href, helperPattern.source], {
       encoding: "utf8", timeout: 10_000
     });
     expect(child.error).toBeUndefined();
@@ -101,7 +105,9 @@ describe("system Trash", () => {
     const run = vi.fn(async () => undefined);
     await expect(moveToSystemTrash(["relative"], undefined, { run })).rejects.toThrow(/Trash operations require absolute paths/);
     await expect(moveToSystemTrash(["/"], undefined, { run })).rejects.toThrow(/Trash operations require absolute paths/);
-    await expect(moveToSystemTrash(["/fixture"], undefined, { run, platform: "linux" })).rejects.toThrow(/macOS/);
+    await expect(moveToSystemTrash(["/fixture"], undefined, { run, platform: "win32" })).rejects.toThrow("System Trash is only supported on macOS and Linux.");
+    // Linux 通過平台檢查後，仍須提供核准的檔案身分。
+    await expect(moveToSystemTrash(["/fixture"], undefined, { run, platform: "linux" })).rejects.toThrow(/approved filesystem identity/);
     expect(run).not.toHaveBeenCalled();
   });
 
@@ -111,6 +117,19 @@ describe("system Trash", () => {
     await expect(runTrashBatches(systemTrashBinary(), paths, run)).rejects.toThrow(/may have moved some items/);
     expect(run).toHaveBeenCalledTimes(2);
     expect(run.mock.calls[0]?.[1]).toHaveLength(64);
+  });
+
+  it("selects the platform helper command through the shared library", () => {
+    const { trashCommand } = createRequire(import.meta.url)("../lib/native-helper.cjs") as {
+      trashCommand(root?: string, platform?: string): { binary: string; args: string[] };
+    };
+    expect(() => trashCommand(undefined, "win32")).toThrow("System Trash is only supported on macOS and Linux.");
+    if (process.platform === "darwin") {
+      expect(trashCommand(undefined, "darwin")).toEqual({ binary: systemTrashBinary(), args: [] });
+    }
+    if (process.platform === "linux") {
+      expect(trashCommand()).toEqual({ binary: systemTrashBinary(), args: ["trash"] });
+    }
   });
 
   it("requires approved identities even when a runner is injected", async () => {

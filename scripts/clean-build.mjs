@@ -19,12 +19,13 @@ export async function cleanBuild(directory = fileURLToPath(new URL("../dist", im
   if (!info.isDirectory() || info.isSymbolicLink()) {
     throw new Error("Build cleanup only accepts a real dist directory; symlinks are not allowed.");
   }
-  if ((options.platform ?? process.platform) !== "darwin") {
-    throw new Error("Build cleanup only supports the macOS system Trash.");
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin" && platform !== "linux") {
+    throw new Error("Build cleanup only supports the macOS or Linux system Trash.");
   }
-  const binary = native.verifyNativeArtifact();
+  const { binary, args } = native.trashCommand();
   // 固定使用原生 helper，失敗時保留資料並中止 build。
-  await (options.run ?? ((helper, paths) => run(helper, paths, { timeout: 60_000 })))(binary, [absolute]);
+  await (options.run ?? ((helper, paths) => run(helper, [...args, ...paths], { timeout: 60_000 })))(binary, [absolute]);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

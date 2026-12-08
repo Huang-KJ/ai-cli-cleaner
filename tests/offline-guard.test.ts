@@ -25,6 +25,9 @@ describe("offline process guard", () => {
   it("refuses running agents and unsupported platforms", async () => {
     expect(api.assertAgentsStopped).toBeTypeOf("function");
     await expect(api.assertAgentsStopped(["codex"], { uid: 501, platform: "darwin", runPs: async () => line(10, 501, "/bin/codex") })).rejects.toThrow("Selected agents are still running");
-    await expect(api.assertAgentsStopped(["codex"], { uid: 501, platform: "linux", runPs: async () => "" })).rejects.toThrow("macOS");
+    await expect(api.assertAgentsStopped(["codex"], { uid: 501, platform: "win32", runPs: async () => "" })).rejects.toThrow("only supported on macOS and Linux");
+    // Linux 已受支援：注入的空清單應以無法確認狀態拒絕，而非平台錯誤。
+    await expect(api.assertAgentsStopped(["codex"], { uid: 501, platform: "linux", runPs: async () => "" })).rejects.toThrow("Cannot confirm agent process status");
+    await expect(api.assertAgentsStopped(["codex"], { uid: 501, platform: "linux", runPs: async () => line(10, 501, "/bin/codex") })).rejects.toThrow("Selected agents are still running");
   });
 });

@@ -141,6 +141,8 @@ export const manifests: CleanerManifest[] = [
       "~/.gemini/antigravity-ide/plugins",
       "~/.gemini/antigravity-ide/user_settings.pb",
       "~/Library/Application Support/Antigravity",
+      "~/.config/Antigravity",
+      "~/.config/Antigravity IDE",
       "~/Library/HTTPStorages/com.google.antigravity",
       "~/Library/Preferences/com.google.antigravity.plist"
     ]
