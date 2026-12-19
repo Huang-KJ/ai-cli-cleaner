@@ -5,7 +5,7 @@ import { constants, createReadStream, promises as fs } from "node:fs";
 import { backup, DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { containsPath, getCanonicalPath, pathExists } from "../fs/paths.js";
+import { containsPath, getCanonicalPath, pathExists, PATH_WALK_LIMITS, PathResourceLimitError } from "../fs/paths.js";
 import { createTemporaryDirectory, discardTemporary } from "../fs/temporary.js";
 import type { TrashFn } from "../cleaners/clean.js";
 import { PreflightChangeError, type DeletionError, type DeletionFailureDetails } from "./types.js";
@@ -61,7 +61,7 @@ export async function createMetadataInventory(
   paths: string[],
   providerRoot: string,
   trustedRoot: string,
-  options: { liveSqlite?: boolean; allowShmBookkeeping?: boolean } = {}
+  options: { liveSqlite?: boolean; allowShmBookkeeping?: boolean; snapshotJsonl?: ReadonlySet<string> } = {}
 ): Promise<MetadataInventory> {
   if (!path.isAbsolute(providerRoot) || !path.isAbsolute(trustedRoot)) {
     throw new Error(`Metadata provider and trusted roots must be absolute paths: ${providerRoot}`);
@@ -97,6 +97,7 @@ export async function createMetadataInventory(
   }
 
   const entries: MetadataEntry[] = [];
+  let snapshotBytes = 0;
   for (const file of [...candidates].sort()) {
     const canonicalPath = await getCanonicalPath(file);
     const relativeFile = path.relative(normalizedRoot, file);
@@ -117,7 +118,10 @@ export async function createMetadataInventory(
         throw new Error(`Refusing symbolic link metadata: ${file}`);
       }
       if (!stat.isFile()) throw new Error(`Metadata must be a regular file: ${file}`);
-      if (kind !== "sqlite" && stat.size > metadataByteLimit) {
+      if (kind === "jsonl" && options.snapshotJsonl?.has(file)) {
+        snapshotBytes += stat.size;
+        if (snapshotBytes > PATH_WALK_LIMITS.bytes) throw new PathResourceLimitError(file);
+      } else if (kind !== "sqlite" && stat.size > metadataByteLimit) {
         throw new Error(`${kind.toUpperCase()} resource limit exceeded: ${file}`);
       }
       if (kind === "sqlite" && stat.nlink !== 1) throw new Error(`Refusing hard-linked SQLite metadata: ${file}`);
@@ -131,7 +135,7 @@ export async function createMetadataInventory(
       };
       await fs.access(file, constants.R_OK | constants.W_OK);
       if (!(options.liveSqlite && kind === "sqlite")) {
-        digest = await hashFile(file);
+        digest = await hashFile(file, kind === "jsonl" ? stat.size : undefined);
       }
     } catch (error) {
       if (!isMissing(error)) throw error;
@@ -463,9 +467,14 @@ export function attachMetadataFailure(
   return annotated;
 }
 
-async function hashFile(file: string): Promise<string> {
+async function hashFile(file: string, expectedBytes?: number): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  // end 包含結尾位置，多讀一個位元組即可偵測增長，避免追著持續寫入的檔案讀取。
+  const stream = createReadStream(file, { end: expectedBytes });
+  for await (const chunk of stream) hash.update(chunk as Buffer);
+  if (expectedBytes !== undefined && stream.bytesRead !== expectedBytes) {
+    throw new PreflightChangeError(`Metadata size changed during hashing; rescan: ${file}`);
+  }
   return hash.digest("hex");
 }
 
@@ -589,7 +598,8 @@ async function assertEntryUnchanged(
       throw stat.isSymbolicLink() || !stat.isFile() || stat.dev !== entry.identity.device
         ? new Error(message) : new PreflightChangeError(message);
     }
-    if (entry.digest !== undefined && await hashFile(entry.path) !== entry.digest) {
+    const expectedBytes = entry.kind === "jsonl" ? entry.identity.sizeBytes : undefined;
+    if (entry.digest !== undefined && await hashFile(entry.path, expectedBytes) !== entry.digest) {
       throw new PreflightChangeError(`Metadata contents changed after preflight; rescan: ${entry.path}`);
     }
   }

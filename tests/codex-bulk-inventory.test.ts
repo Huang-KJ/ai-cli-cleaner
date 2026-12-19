@@ -310,6 +310,52 @@ describe("Codex bulk residual inventory", () => {
     expect(JSON.parse(await fs.readFile(fixture.global, "utf8"))["pinned-thread-ids"]).toContain("selected");
   });
 
+  it("cleans a rollout larger than the JSONL index limit and removes only its local reference", async () => {
+    const fixture = await makeFixture();
+    const directory = path.join(fixture.root, "sessions", "2026", "10", "01");
+    await fs.mkdir(directory, { recursive: true });
+    const file = path.join(directory, "rollout-selected.jsonl");
+    await fs.writeFile(file, '{"type":"session_meta","payload":{"id":"selected"}}\n');
+    // 用稀疏檔模擬大型對話；預檢只解析首行，仍須完整比對檔案內容。
+    await fs.truncate(file, 72 * 1024 * 1024);
+    const plan = await prepareClean(["codex"], { home: fixture.home, checkOpenPaths: closed, trash: fixture.move });
+    expect((await fs.stat(file)).size).toBe(72 * 1024 * 1024);
+    expect(JSON.parse(await fs.readFile(fixture.global, "utf8"))["pinned-thread-ids"]).toContain("selected");
+    const result = await plan.execute();
+    expect(result.failures).toEqual([]);
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(JSON.parse(await fs.readFile(fixture.global, "utf8"))["pinned-thread-ids"]).toEqual(["nested", "remote-only"]);
+  });
+
+  it("detects changes beyond 64 MiB in an archived rollout even if size and mtime are unchanged", async () => {
+    const fixture = await makeFixture();
+    const directory = path.join(fixture.root, "archived_sessions");
+    await fs.mkdir(directory);
+    const file = path.join(directory, "rollout-selected.jsonl");
+    await fs.writeFile(file, '{"payload":{"id":"selected"}}\n');
+    const offset = 64 * 1024 * 1024;
+    await fs.truncate(file, offset + 1);
+    await fs.utimes(file, 1700000000, 1700000000);
+    const plan = await prepareClean(["codex"], { home: fixture.home, checkOpenPaths: closed, trash: fixture.move });
+    const handle = await fs.open(file, "r+");
+    try { await handle.write(Buffer.from("x"), 0, 1, offset); }
+    finally { await handle.close(); }
+    await fs.utimes(file, 1700000000, 1700000000);
+    await expect(plan.execute()).rejects.toThrow(/contents changed after preflight/);
+    expect((await fs.stat(file)).size).toBe(offset + 1);
+    expect(JSON.parse(await fs.readFile(fixture.global, "utf8"))["pinned-thread-ids"]).toContain("selected");
+  });
+
+  it.each(["session_index.jsonl", "history.jsonl"])("keeps the size limit on the shared %s index", async (name) => {
+    const fixture = await makeFixture();
+    const file = path.join(fixture.root, name);
+    await fs.writeFile(file, "");
+    await fs.truncate(file, 64 * 1024 * 1024 + 1);
+    await expect(prepareClean(["codex"], { home: fixture.home, checkOpenPaths: closed, trash: fixture.move }))
+      .rejects.toThrow(/JSONL resource limit exceeded/);
+    expect((await fs.stat(file)).size).toBe(64 * 1024 * 1024 + 1);
+  });
+
   it("explains why a rollout cannot be validated before changing bulk data", async () => {
     const fixture = await makeFixture();
     const directory = path.join(fixture.root, "sessions", "2026", "10", "01");

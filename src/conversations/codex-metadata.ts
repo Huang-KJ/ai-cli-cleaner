@@ -106,10 +106,11 @@ export async function prepareCodexConversationMetadata(
     ...sourcePaths.globalStateFiles ?? [],
     ...sourcePaths.globalStateDatabase ? [sourcePaths.globalStateDatabase] : []
   ]);
+  // 已驗證的對話檔只解析首行並串流核對整檔，不套用共用索引的解析上限。
   const sourceInventory = await createMetadataInventory([
     ...codexMetadataFiles(sourcePaths).filter((file) => !globalPaths.has(file)),
     ...rollouts
-  ], root, home, { allowShmBookkeeping: true });
+  ], root, home, { allowShmBookkeeping: true, snapshotJsonl: new Set(rollouts) });
   // 共用 residual 驗證已檢查 state/app schema，且僅開啟私有資料庫副本。
   const residual = await readCodexResidualIds(home, sourcePaths, options);
   if (residual.disabledReason) {

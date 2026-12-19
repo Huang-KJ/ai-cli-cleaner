@@ -174,6 +174,21 @@ describe("bounded provider resources", () => {
     expect(trash).not.toHaveBeenCalled();
   });
 
+  it("rejects a rollout that grows after its size is recorded, before accepting a digest", async () => {
+    const home = await homeFixture();
+    const root = path.join(home, ".codex");
+    const file = path.join(root, "sessions", "rollout.jsonl");
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, '{"payload":{"id":"synthetic"}}\n');
+    const access = fs.access.bind(fs);
+    vi.spyOn(fs, "access").mockImplementationOnce(async (target, mode) => {
+      await access(target, mode);
+      await fs.appendFile(file, '{}\n');
+    });
+    await expect(createMetadataInventory([file], root, home, { snapshotJsonl: new Set([file]) }))
+      .rejects.toThrow(/size changed during hashing/);
+  });
+
   it("bounds Grok deletion tree validation reached directly without discovery", async () => {
     const home = await homeFixture();
     const directory = path.join(home, ".grok", "sessions", "group", "selected");
