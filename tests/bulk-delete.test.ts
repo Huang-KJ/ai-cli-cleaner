@@ -233,6 +233,63 @@ describe("all-conversation deletion", () => {
     await expect(plan.execute()).rejects.toThrow(/already been executed/);
   });
 
+  it("keeps Antigravity setup cache changes from blocking the confirmed cleanup", async () => {
+    const folder = ".gemini/antigravity-cli/cache";
+    const onboarding = await write(`${folder}/onboarding.json`, '{"ready":false}');
+    const project = await write(`${folder}/default_project_id.txt`, "project");
+    const unrelated = await write(`${folder}/other/data.json`, "unrelated");
+    await write(".copilot/session-state/one/events.jsonl");
+    const plan = await planFor(["copilot", "antigravity"]);
+    const update = await write(`${folder}/new.tmp`, '{"ready":true}');
+    await fs.rename(update, onboarding);
+    const result = await plan.execute();
+    expect(result.failures).toEqual([]);
+    expect(moved).toEqual([path.join(home, ".copilot", "session-state")]);
+    expect(await fs.readFile(onboarding, "utf8")).toBe('{"ready":true}');
+    expect(await fs.readFile(project, "utf8")).toBe("project");
+    expect(await fs.readFile(unrelated, "utf8")).toBe("unrelated");
+  });
+
+  it("trashes only the two known Antigravity conversation cache files", async () => {
+    const folder = ".gemini/antigravity-cli/cache";
+    const current = await write(`${folder}/last_conversations.json`, '{"work":"selected"}');
+    const legacy = await write(`${folder}/lastConversations.json`, "[]");
+    const kept = await write(`${folder}/last_conversations.json.bak`, "keep");
+    const plan = await planFor(["antigravity"]);
+    await write(`${folder}/onboarding.json`, "{}");
+    expect((await plan.execute()).failures).toEqual([]);
+    expect(moved.sort()).toEqual([current, legacy].sort());
+    expect(await fs.readFile(kept, "utf8")).toBe("keep");
+    expect((await planFor(["antigravity"])).entries).toEqual([]);
+  });
+
+  it.each(["last_conversations.json", "lastConversations.json"])(
+    "stops before any move if Antigravity cache index %s changes after confirmation", async (name) => {
+      await write(".copilot/session-state/one/events.jsonl");
+      const file = await write(`.gemini/antigravity-cli/cache/${name}`, "{}");
+      const plan = await planFor(["copilot", "antigravity"]);
+      await fs.writeFile(file, '{"work":"new"}');
+      await expect(plan.execute()).rejects.toThrow(`Path changed after scanning; rerun the command: ${file}`);
+      expect(moved).toEqual([]);
+    });
+
+  it("rejects a directory masquerading as an Antigravity cache index", async () => {
+    const child = await write(".gemini/antigravity-cli/cache/last_conversations.json/project.txt");
+    await expect(planFor(["antigravity"])).rejects.toThrow(/regular file/);
+    expect(await fs.readFile(child, "utf8")).toBe("synthetic");
+    expect(moved).toEqual([]);
+  });
+
+  it("refuses a redirected Antigravity cache without moving files", async () => {
+    const target = await write("unrelated/last_conversations.json", "keep");
+    const root = path.join(home, ".gemini", "antigravity-cli");
+    await fs.mkdir(root, { recursive: true });
+    await fs.symlink(path.dirname(target), path.join(root, "cache"), "dir");
+    await expect(planFor(["antigravity"])).rejects.toThrow(/redirected/);
+    expect(await fs.readFile(target, "utf8")).toBe("keep");
+    expect(moved).toEqual([]);
+  });
+
   it("clears known stores across all five providers while preserving credentials", async () => {
     await write(".codex/sessions/orphan.jsonl", JSON.stringify({ type: "session_meta", payload: { id: "orphan" } }) + "\n");
     await write(".copilot/session-state/orphan/events.jsonl");

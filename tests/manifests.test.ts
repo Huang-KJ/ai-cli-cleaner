@@ -40,7 +40,8 @@ describe("AI Agent cleaner manifests", () => {
       "~/.gemini/antigravity-cli/conversations",
       "~/.gemini/antigravity-cli/conversation_summaries.db*",
       "~/.gemini/antigravity-cli/history.jsonl",
-      "~/.gemini/antigravity-cli/cache",
+      "~/.gemini/antigravity-cli/cache/last_conversations.json",
+      "~/.gemini/antigravity-cli/cache/lastConversations.json",
       "~/.gemini/antigravity-ide/brain",
       "~/.gemini/antigravity-ide/conversations",
       "~/.gemini/antigravity-ide/html_artifacts",
@@ -60,7 +61,7 @@ describe("AI Agent cleaner manifests", () => {
     expect(patterns).not.toContain("~/.cache/opencode");
     expect(patterns).not.toContain("~/.grok/logs");
     expect(patterns.some((pattern) => /\/(?:log|logs)(?:\/|$)|recentdocuments/i.test(pattern))).toBe(false);
-    expect(patterns).toContain("~/.gemini/antigravity-cli/cache");
+    expect(patterns).not.toContain("~/.gemini/antigravity-cli/cache");
   });
 
   it("cleans documented Claude application records without deleting the configuration root", () => {

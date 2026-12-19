@@ -81,7 +81,7 @@ export async function scanManifests(
             throw new Error(`Refusing to clean a path that contains preserved data: ${overlappingPreservedPath}`);
           }
 
-          const snapshot = await getPathSnapshot(resolvedPath);
+          const snapshot = await getPathSnapshot(resolvedPath, { fileOnly: manifest.fileOnlyPatterns?.includes(pattern) });
           const preservationGuards = preservation.get(resolvedPath);
           if (preservationGuards) await validatePreservationGuards(preservationGuards);
           const identity = snapshot?.identity;

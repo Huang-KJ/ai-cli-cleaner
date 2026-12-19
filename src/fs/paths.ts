@@ -93,7 +93,7 @@ export async function getPathIdentity(targetPath: string): Promise<ScanPathIdent
   return (await getPathSnapshot(targetPath))?.identity;
 }
 
-export async function getPathSnapshot(targetPath: string): Promise<{
+export async function getPathSnapshot(targetPath: string, options: { fileOnly?: boolean } = {}): Promise<{
   identity: ScanPathIdentity;
   sizeBytes: number;
 } | undefined> {
@@ -108,6 +108,9 @@ export async function getPathSnapshot(targetPath: string): Promise<{
     throw error;
   }
 
+  if (options.fileOnly && !stat.isFile()) {
+    throw new Error(`Cleanup target must be a regular file: ${targetPath}`);
+  }
   const kind = stat.isDirectory()
     ? "directory"
     : stat.isFile()

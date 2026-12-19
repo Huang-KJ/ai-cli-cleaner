@@ -2,6 +2,12 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { CleanerManifest, ProviderId } from "./types.js";
 
+// 同一個快取目錄也存放初始設定與預設專案，僅選擇已知的最近對話索引。
+const antigravityIndexes = [
+  "~/.gemini/antigravity-cli/cache/last_conversations.json",
+  "~/.gemini/antigravity-cli/cache/lastConversations.json"
+];
+
 export const manifests: CleanerManifest[] = [
   {
     id: "codex",
@@ -89,6 +95,7 @@ export const manifests: CleanerManifest[] = [
   {
     id: "antigravity",
     name: "Google Antigravity",
+    fileOnlyPatterns: antigravityIndexes,
     deletePatterns: [
       "~/.gemini/antigravity-cli/conversation_summaries.db*",
       "~/.gemini/antigravity-cli/jetbox_summaries_proto.pb",
@@ -98,7 +105,7 @@ export const manifests: CleanerManifest[] = [
       "~/.gemini/antigravity-cli/history.jsonl",
       "~/.gemini/antigravity-cli/implicit",
       "~/.gemini/antigravity-cli/scratch",
-      "~/.gemini/antigravity-cli/cache",
+      ...antigravityIndexes,
       // 較早的 CLI 版本使用 ~/.gemini/antigravity，摘要資料庫與 antigravity-cli 同格式。
       "~/.gemini/antigravity/conversation_summaries.db*",
       "~/.gemini/antigravity/agyhub_summaries_proto.pb",
