@@ -1,4 +1,4 @@
-import { cp, mkdir, writeFile, chmod, symlink } from "node:fs/promises";
+import { cp, mkdir, realpath, writeFile, chmod, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -22,8 +22,9 @@ describe("native claim provenance", () => {
       }
       const sources = path.join(root, "native/linux-helper");
       await writeFile(path.join(sources, "extra_test.go"), "package main\n");
+      const physicalRoot = await realpath(root);
       for (const arch of ["arm64", "x64"]) {
-        expect(verifyLinuxHelper(root, arch)).toBe(path.join(root, "vendor", `linux-helper-${arch}`));
+        expect(verifyLinuxHelper(root, arch)).toBe(path.join(physicalRoot, "vendor", `linux-helper-${arch}`));
       }
       await writeFile(path.join(sources, "main.go"), "package main\n");
       expect(() => verifyLinuxHelper(root, "x64")).toThrow(/source differs/);
