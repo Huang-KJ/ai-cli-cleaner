@@ -1,4 +1,5 @@
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { scopeCodexMetadata, type CodexMetadataPaths, type CodexMemoryOptions } from "./codex-paths.js";
 import { toError } from "./metadata-values.js";
 import { validateExactStoragePath } from "./storage-paths.js";
@@ -19,6 +20,37 @@ export interface CodexTableSchema {
 export interface CodexDatabaseSchema {
   required?: string[];
   tables: CodexTableSchema[];
+  validate?: (database: DatabaseSync) => void;
+}
+
+// Codex 的回合快取以 rollout 儲存對話 ID。只有已知結構才能整庫搬移或依外鍵清除。
+function validateTurnMetadata(db: DatabaseSync): void {
+  const fail = (): never => { throw new Error("Unsupported or inconsistent Codex turn metadata cache."); };
+  if (db.prepare("PRAGMA user_version").get()?.user_version !== 4096 ||
+      tableNames(db).sort().join(",") !== "facts,turns" ||
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view')").get()) fail();
+  const checkColumns = (name: string, expected: [string, string, number, number][]) => {
+    const columns = db.prepare(`PRAGMA table_xinfo(${quote(name)})`).all();
+    if (columns.length !== expected.length) fail();
+    for (const [i, [field, type, primary, required]] of expected.entries()) {
+      const column = columns[i]!;
+      if (column.name !== field || column.type !== type || column.pk !== primary ||
+          column.notnull !== required || column.hidden !== 0) fail();
+    }
+  };
+  checkColumns("turns", [
+    ["id", "INTEGER", 1, 0], ["rollout", "TEXT", 0, 1], ["turn_id", "TEXT", 0, 1],
+    ["position", "INTEGER", 0, 1], ["final_agent_ordinal", "INTEGER", 0, 0]
+  ]);
+  checkColumns("facts", [
+    ["turn", "INTEGER", 1, 1], ["ordinal", "INTEGER", 2, 1], ["fact_index", "INTEGER", 3, 1],
+    ["item_id", "TEXT", 0, 0], ["payload", "BLOB", 0, 0]
+  ]);
+  const keys = db.prepare("PRAGMA foreign_key_list(facts)").all();
+  const key = keys[0];
+  if (keys.length !== 1 || key?.table !== "turns" || key.from !== "turn" || key.to !== "id" ||
+      key.on_delete !== "CASCADE" || db.prepare("PRAGMA foreign_key_list(turns)").get() ||
+      db.prepare("PRAGMA foreign_key_check").get()) fail();
 }
 
 // 全域狀態資料庫為 settings 鍵值表，不屬於 thread_id 資料表型 schema。
@@ -53,6 +85,10 @@ export const codexDatabaseSchemas: Record<CodexDatabaseKey, CodexDatabaseSchema>
   threadHistoryDatabase: { tables: threadTables([
     "thread_items", "thread_realtime_items", "thread_turns", "thread_history_projection_state"
   ]) },
+  turnMetadataDatabase: {
+    validate: validateTurnMetadata,
+    tables: [{ name: "turns", idColumns: ["rollout"], requiredId: true }]
+  },
   logsDatabase: { required: ["logs"], tables: threadTables(["logs"]) },
   goalsDatabase: { tables: threadTables(["thread_goal_continuation_deferrals", "thread_goals"]) },
   memoriesDatabase: { required: ["stage1_outputs"], tables: memoryTables },
@@ -112,6 +148,7 @@ export async function readCodexResidualIds(
       if (check.status === "missing") continue;
       if (check.status === "invalid") throw new Error(check.reason);
       await withPrivateReadDatabase(home, root, check.path, (database) => {
+        spec.validate?.(database);
         const tables = new Set(tableNames(database));
         for (const table of spec.required ?? []) {
           if (!tables.has(table)) addIssue(file, new Error(`Missing required table ${table}`));

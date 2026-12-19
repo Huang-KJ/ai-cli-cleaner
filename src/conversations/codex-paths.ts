@@ -1,6 +1,6 @@
 import path from "node:path";
 import { promises as fs } from "node:fs";
-import { createPathWalkBudget, readDirectoryBounded } from "../fs/paths.js";
+import { createPathWalkBudget, pathExists, readDirectoryBounded, SQLITE_SIDECAR_SUFFIXES } from "../fs/paths.js";
 
 export interface CodexMetadataPaths {
   stateDatabase: string;
@@ -10,6 +10,7 @@ export interface CodexMetadataPaths {
   // App 由 .codex-global-state.json 遷移而來的 settings 資料庫；兩者可能並存。
   globalStateDatabase?: string;
   threadHistoryDatabase?: string;
+  turnMetadataDatabase?: string;
   logsDatabase?: string;
   goalsDatabase?: string;
   memoriesDatabase?: string;
@@ -48,6 +49,7 @@ const codexFiles = {
   ],
   globalStateDatabase: ".codex-global-state.sqlite",
   threadHistoryDatabase: "thread_history_1.sqlite",
+  turnMetadataDatabase: "turn_metadata_1.sqlite",
   logsDatabase: "logs_2.sqlite",
   goalsDatabase: "goals_1.sqlite",
   memoriesDatabase: "memories_1.sqlite",
@@ -90,6 +92,7 @@ export function codexJsonlIndexes(paths: Partial<CodexMetadataPaths>) {
 
 export async function assertKnownCodexDatabases(home: string): Promise<void> {
   const root = path.resolve(home, ".codex");
+  const turnCache = path.join(root, codexFiles.turnMetadataDatabase);
   const known = new Set(codexMetadataFiles(getCodexMetadataPaths(home, { includeMemories: true })).map((file) => path.resolve(file)));
   const unknown: string[] = [];
   const walkBudget = createPathWalkBudget();
@@ -107,7 +110,9 @@ export async function assertKnownCodexDatabases(home: string): Promise<void> {
       const file = path.join(directory, entry.name);
       const base = file.replace(/-(?:wal|shm|journal)$/i, "");
       if (/\.(?:sqlite|db)(?:-(?:wal|shm|journal))?$/i.test(entry.name)) {
-        if (!known.has(base) || !entry.isFile()) unknown.push(path.relative(root, file));
+        const invalidSidecar = base === turnCache && file !== base &&
+          (!SQLITE_SIDECAR_SUFFIXES.some((suffix) => file === base + suffix) || !(await pathExists(base)));
+        if (!known.has(base) || !entry.isFile() || invalidSidecar) unknown.push(path.relative(root, file));
       } else if (directory !== root && !entry.isFile()) {
         unknown.push(path.relative(root, file));
       }

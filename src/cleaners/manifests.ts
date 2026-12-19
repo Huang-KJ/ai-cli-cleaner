@@ -21,6 +21,7 @@ export const manifests: CleanerManifest[] = [
       "~/.codex/queue_1.sqlite*",
       "~/.codex/state_5.sqlite*",
       "~/.codex/thread_history_1.sqlite*",
+      "~/.codex/turn_metadata_1.sqlite*",
       "~/.codex/thread-writer-locks",
       "~/.codex/rollout-migrations",
       "~/.codex/shell_snapshots",

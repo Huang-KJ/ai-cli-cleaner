@@ -8,6 +8,7 @@ import { discoverConversations } from "../src/conversations/discover.js";
 import { deleteConversations } from "../src/conversations/delete.js";
 import { getCodexMetadataPaths } from "../src/conversations/codex-paths.js";
 import { prepareCodexThreadsMetadata } from "../src/conversations/codex-metadata.js";
+import { prepareClean } from "../src/cleaners/plan.js";
 
 const homes: string[] = [];
 afterEach(async () => {
@@ -445,6 +446,98 @@ describe("Codex auxiliary metadata-only inventory", () => {
     expect(discovery.conversations[0]?.disabledReason).toBeTruthy();
     expect(discovery.warnings.join("\n")).toMatch(/ID/);
   });
+});
+
+const turnFile = "turn_metadata_1.sqlite";
+
+async function seedTurns(home: string, cascade = true) {
+  const db = await makeDatabase(home, turnFile);
+  db.exec(`PRAGMA user_version = 4096;
+    CREATE TABLE turns(id INTEGER PRIMARY KEY, rollout TEXT NOT NULL, turn_id TEXT NOT NULL,
+      position INTEGER NOT NULL, final_agent_ordinal INTEGER, UNIQUE(rollout, turn_id));
+    CREATE TABLE facts(turn INTEGER NOT NULL REFERENCES turns(id) ${cascade ? "ON DELETE CASCADE" : ""},
+      ordinal INTEGER NOT NULL, fact_index INTEGER NOT NULL, item_id TEXT, payload BLOB,
+      PRIMARY KEY(turn, ordinal, fact_index));
+    CREATE INDEX private_turns ON turns(rollout) WHERE position < 0;
+    CREATE INDEX unsupported ON facts(turn) WHERE payload IS NULL;
+    INSERT INTO turns VALUES (9007199254740993,'selected','shared',1,0),
+      (2,'selected','other',-1,NULL), (3,'retained','shared',1,0);
+    INSERT INTO facts VALUES (9007199254740993,0,1,'a',X'0102'), (2,0,1,NULL,NULL),
+      (3,0,1,'selected',X'0304');`);
+  return db;
+}
+
+describe("Codex turn metadata cache", () => {
+  it("discovers rollouts and removes only selected turns and their dependent facts", async () => {
+    const home = await makeHome();
+    (await seedTurns(home)).close();
+    const file = path.join(home, ".codex", turnFile);
+    const original = await fs.readFile(file);
+    const discovery = await discoverConversations(["codex"], { home });
+    expect(discovery.warnings).toEqual([]);
+    expect(discovery.conversations.map((item) => item.id).sort()).toEqual(["retained", "selected"]);
+    const selected = discovery.conversations.find((item) => item.id === "selected")!;
+    expect(selected.guardPaths).toContain(file);
+    const options = { home, trash: movingTrash(home), checkOpenPaths: closed };
+    const preview = await deleteConversations([selected], { ...options, dryRun: true });
+    expect(preview.previewed).toEqual([selected]);
+    expect(await fs.readFile(file)).toEqual(original);
+    const result = await deleteConversations([selected], options);
+    expect(result.failures).toEqual([]);
+    expect(result.deleted).toEqual([selected]);
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(db.prepare("SELECT id, rollout FROM turns").all()).toEqual([{ id: 3, rollout: "retained" }]);
+      expect(db.prepare("SELECT turn, item_id, hex(payload) AS value FROM facts").all())
+        .toEqual([{ turn: 3, item_id: "selected", value: "0304" }]);
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally { db.close(); }
+  });
+
+  it("moves the verified cache and its WAL group together while preserving unrelated files", async () => {
+    const home = await makeHome();
+    const file = path.join(home, ".codex", turnFile);
+    const db = await seedTurns(home);
+    const group = [file, file + "-wal", file + "-shm"];
+    try {
+      db.exec("PRAGMA journal_mode=WAL; INSERT INTO turns VALUES(4,'in-wal','last',2,0)");
+      for (const member of group) await fs.copyFile(member, path.join(home, path.basename(member)));
+    } finally { db.close(); }
+    for (const member of group) await fs.copyFile(path.join(home, path.basename(member)), member);
+    await fs.writeFile(file + ".bak", "retained");
+    const moved: string[][] = [];
+    const move = movingTrash(home);
+    const plan = await prepareClean(["codex"], { home, checkOpenPaths: closed, trash: async (files) => {
+      moved.push(files);
+      await move(files);
+    } });
+    expect(plan.entries.map((entry) => entry.path).sort()).toEqual([...group].sort());
+    expect(moved).toEqual([]);
+    expect((await plan.execute()).failures).toEqual([]);
+    expect(moved.map((files) => [...files].sort())).toEqual([[...group].sort()]);
+    expect(await fs.readFile(file + ".bak", "utf8")).toBe("retained");
+  });
+
+  it.each(["version", "extra table", "missing facts", "wrong foreign key", "orphan facts", "trigger", "extra column"])(
+    "refuses an unverified cache before moving data: %s", async (kind) => {
+      const home = await makeHome();
+      const db = await seedTurns(home, kind !== "wrong foreign key");
+      try {
+        if (kind === "version") db.exec("PRAGMA user_version=4097");
+        if (kind === "extra table") db.exec("CREATE TABLE settings(id TEXT)");
+        if (kind === "missing facts") db.exec("DROP TABLE facts");
+        if (kind === "orphan facts") db.exec("PRAGMA foreign_keys=OFF; INSERT INTO facts VALUES(88,0,1,NULL,NULL)");
+        if (kind === "trigger") db.exec("CREATE TRIGGER unsafe AFTER DELETE ON turns BEGIN DELETE FROM facts; END");
+        if (kind === "extra column") db.exec("ALTER TABLE turns ADD COLUMN host_id TEXT");
+      } finally { db.close(); }
+      const file = path.join(home, ".codex", turnFile);
+      const original = await fs.readFile(file);
+      await expect(prepareClean(["codex"], { home, checkOpenPaths: closed, trash: movingTrash(home) }))
+        .rejects.toThrow(/turn metadata/i);
+      await expect(prepareCodexThreadsMetadata(home, getCodexMetadataPaths(home), ["selected"], movingTrash(home)))
+        .rejects.toThrow(/turn metadata/i);
+      expect(await fs.readFile(file)).toEqual(original);
+    });
 });
 
 async function makeHome() {

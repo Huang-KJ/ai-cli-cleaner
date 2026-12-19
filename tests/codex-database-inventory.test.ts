@@ -17,7 +17,9 @@ async function fixture() {
 
 describe("Codex database format boundary", () => {
   it.each([
-    "new_series_1.sqlite", "memories_v2_2.sqlite", "sqlite/codex-prod.db", "sqlite/new.db-wal", "sqlite/v2/new.db",
+    "new_series_1.sqlite", "memories_v2_2.sqlite", "turn_metadata_2.sqlite", "turn_metadata_2.sqlite-shm",
+    "turn_metadata_1.sqlite-wal", "turn_metadata_1.sqlite-shm", "turn_metadata_1.sqlite-journal",
+    "sqlite/codex-prod.db", "sqlite/new.db-wal", "sqlite/v2/new.db",
     "sqlite/codex-thread-summaries-nightly.db", "sqlite/codex-history-snapshots-beta.db",
     ".codex-global-state-v2.sqlite", "sqlite/.codex-global-state.sqlite"
   ])(
@@ -35,6 +37,7 @@ describe("Codex database format boundary", () => {
     const home = await fixture();
     for (const file of [
       "state_5.sqlite", "state_5.sqlite-wal", "memories_v2_1.sqlite", "memories_v2_1.sqlite-shm",
+      "turn_metadata_1.sqlite", "turn_metadata_1.sqlite-wal", "turn_metadata_1.sqlite-shm", "turn_metadata_1.sqlite-journal",
       "memories_v2_1.sqlite-wal", "memories_v2_1.sqlite-journal", "config.toml",
       ".codex-global-state.sqlite", ".codex-global-state.sqlite-journal",
       "sqlite/codex-dev.db", "sqlite/codex-dev.db-shm",

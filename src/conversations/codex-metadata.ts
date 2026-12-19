@@ -222,6 +222,7 @@ async function deleteCodexDatabaseRows(
 ): Promise<void> {
   for (const [key, schema] of codexDatabaseEntries) {
     if (key === "stateDatabase") await deleteStateRows(paths[key], threadIds, inventory, rolloutPaths);
+    else if (key === "turnMetadataDatabase") await deleteTurnMetadata(paths[key], threadIds, inventory);
     else await deleteCodexRows(paths[key], schema, threadIds, inventory);
   }
 }
@@ -249,6 +250,7 @@ async function validateCodexDatabase(
   if (!file || !(await pathExists(file))) return;
   const database = new DatabaseSync(file, { readOnly: true });
   try {
+    expected.validate?.(database);
     const existing = new Set(tableNames(database));
     for (const table of expected.required ?? []) {
       if (!existing.has(table)) throw new Error(`Codex metadata is missing required table ${table}: ${file}`);
@@ -349,6 +351,34 @@ function selectStateRows(database: DatabaseSync, threadIds: string[], rolloutPat
   const selected = selectCodexRows(codexDatabaseSchemas.stateDatabase, threadIds);
   return (table, row) => table === "rollout_migration_skipped_rollouts"
     ? typeof row.rollout_path === "string" && rollouts.has(row.rollout_path) : selected(table, row);
+}
+
+async function deleteTurnMetadata(
+  file: string | undefined,
+  threadIds: string[],
+  inventory?: MetadataInventory
+): Promise<void> {
+  if (!file || !threadIds.length || !(await pathExists(file))) return;
+  await assertMetadataTargetUnchanged(file, inventory);
+  const ids = new Set(threadIds);
+  transact(file, (db) => {
+    const remove = db.prepare("DELETE FROM turns WHERE rollout = ?");
+    for (const id of ids) remove.run(id);
+  }, (db) => {
+    // 在刪除前記下整數主鍵，僅容許外鍵連帶刪除這些回合的 facts。
+    const turns = new Set<bigint>();
+    const query = db.prepare("SELECT id FROM turns WHERE rollout = ?");
+    query.setReadBigInts(true);
+    for (const id of ids) {
+      for (const row of query.iterate(id)) {
+        if (typeof row.id !== "bigint") throw new Error("Invalid Codex turn metadata ID.");
+        turns.add(row.id);
+      }
+    }
+    return (table, row) => table === "turns"
+      ? typeof row.rollout === "string" && ids.has(row.rollout)
+      : table === "facts" && typeof row.turn === "bigint" && turns.has(row.turn);
+  });
 }
 
 async function deleteCodexRows(

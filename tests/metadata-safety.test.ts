@@ -35,7 +35,7 @@ describe("metadata safety", () => {
     const reordered = { kind: "codex", extra: "/unrelated", ...Object.fromEntries(Object.entries(paths).reverse()) };
     const expected = [
       "state_5.sqlite", "session_index.jsonl", "history.jsonl", ".codex-global-state.json",
-      ".codex-global-state.json.bak", ".codex-global-state.sqlite", "thread_history_1.sqlite",
+      ".codex-global-state.json.bak", ".codex-global-state.sqlite", "thread_history_1.sqlite", "turn_metadata_1.sqlite",
       "logs_2.sqlite", "goals_1.sqlite", "memories_1.sqlite", "memories_v2_1.sqlite", "queue_1.sqlite",
       "sqlite/codex.db", "sqlite/codex-dev.db", "sqlite/codex-thread-summaries.db",
       "sqlite/codex-thread-summaries-dev.db", "sqlite/codex-history-snapshots.db",
