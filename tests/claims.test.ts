@@ -1,7 +1,7 @@
 import { mkdir, writeFile, readFile, lstat, link, access, chmod, symlink, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { claimPaths, snapshotClaimIdentity } from "../src/fs/claims.js";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 import { withOperation, listOperations, inspectOperation, wrapOperationTrash } from "../src/recovery/operations.js";
@@ -10,6 +10,76 @@ import { rename } from "node:fs/promises";
 import { cleanEntries } from "../src/cleaners/clean.js";
 
 describe("anchored private claims", () => {
+  it.each([["a", "a"], ["a", "a/b/c"], ["a/b/c", "a"]])(
+    "rejects overlapping targets %s and %s in either order before the helper runs", async (first, second) => {
+      const home = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
+      try {
+        await mkdir(path.join(home, "a", "b"), { recursive: true });
+        const file = path.join(home, "a", "b", "c");
+        await writeFile(file, "unchanged");
+        const targets = [first, second].map((name) => {
+          const source = path.join(home, name);
+          return { path: source, identity: snapshotClaimIdentity(source) };
+        });
+        await expect(claimPaths(home, targets)).rejects.toThrow("Claim sources cannot overlap.");
+        expect(await readFile(file, "utf8")).toBe("unchanged");
+      } finally { await fixtureTrash(home, { recursive: true }); }
+    });
+
+  it("allows siblings and similar prefixes, even when intermediate directories are missing", async () => {
+    const home = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
+    try {
+      const targets = ["a", "a-long/b", "a-long/c"].map((name) => ({ path: path.join(home, name) }));
+      const claim = await claimPaths(home, targets);
+      expect(claim.files.size).toBe(0);
+      await claim.rollback();
+    } finally { await fixtureTrash(home, { recursive: true }); }
+  });
+
+  it.skipIf(process.platform !== "linux").each([false, true])(
+    "recovers a real Linux claim with its original identity when Trash is blocked=%s", async (blocked) => {
+      const home = await fixtureTemp(path.join(tmpdir(), "cleaner-linux-trash-"));
+      const data = path.join(home, "data");
+      const trash = path.join(data, "Trash");
+      const file = path.join(home, "合成 % 資料.jsonl");
+      // 只使用本次合成資料夾中的 FreeDesktop 垃圾桶。
+      vi.stubEnv("XDG_DATA_HOME", data);
+      try {
+        await mkdir(trash, { recursive: true, mode: 0o700 });
+        if (blocked) await chmod(trash, 0o777);
+        await writeFile(file, "original\n");
+        const before = snapshotClaimIdentity(file);
+        const run = withOperation({ home, kind: "clean", target: ["grok"] }, () =>
+          wrapOperationTrash(moveToSystemTrash)([file], new Map([[file, before]])));
+        if (blocked) await expect(run).rejects.toThrow(/Trash operation failed/);
+        else await run;
+        const [summary] = await listOperations(home);
+        const { operation, claims } = await inspectOperation(summary!.id, home);
+        expect(operation.status).toBe(blocked ? "partial" : "succeeded");
+        expect(operation.uncertainPaths).toEqual(blocked ? [file] : []);
+        expect(operation.helperFailed).toBe(blocked);
+        expect(claims).toHaveLength(1);
+        const claim = claims[0]!;
+        expect(claim.state).toBe(blocked ? "claimed" : "trashed");
+        expect(claim.targets).toEqual([expect.objectContaining({ source: file })]);
+        const { slot } = claim.targets![0] as { slot: string };
+        const held = path.join(claim.directory, "original", slot);
+        const from = blocked ? held : path.join(trash, "files", slot);
+        if (!blocked) {
+          const info = await readFile(path.join(trash, "info", slot + ".trashinfo"), "utf8");
+          expect(decodeURIComponent(/^Path=(.+)$/m.exec(info)![1]!)).toBe(held);
+        }
+        await expect(lstat(file)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(snapshotClaimIdentity(from)).toMatchObject({ device: before.device, inode: before.inode });
+        await rename(from, file);
+        expect(await readFile(file, "utf8")).toBe("original\n");
+      } finally {
+        vi.unstubAllEnvs();
+        await fixtureTrash(home, { recursive: true });
+      }
+    }
+  );
+
   it("mutates only a private copy and preserves a late hard-link alias", async () => {
     const home = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
     try {

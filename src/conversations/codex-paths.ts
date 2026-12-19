@@ -38,55 +38,54 @@ export function scopeCodexMetadata<T extends Partial<CodexMetadataPaths>>(
   return scoped;
 }
 
+const codexFiles = {
+  stateDatabase: "state_5.sqlite",
+  sessionIndex: "session_index.jsonl",
+  historyFile: "history.jsonl",
+  globalStateFiles: [
+    ".codex-global-state.json",
+    ".codex-global-state.json.bak"
+  ],
+  globalStateDatabase: ".codex-global-state.sqlite",
+  threadHistoryDatabase: "thread_history_1.sqlite",
+  logsDatabase: "logs_2.sqlite",
+  goalsDatabase: "goals_1.sqlite",
+  memoriesDatabase: "memories_1.sqlite",
+  memoriesV2Database: "memories_v2_1.sqlite",
+  queueDatabase: "queue_1.sqlite",
+  // App 依 BUILD_FLAVOR 命名：正式版無後綴，開發版加 -dev；兩者可能同時存在。
+  appDatabase: "sqlite/codex.db",
+  devAppDatabase: "sqlite/codex-dev.db",
+  threadSummariesDatabase: "sqlite/codex-thread-summaries.db",
+  devThreadSummariesDatabase: "sqlite/codex-thread-summaries-dev.db",
+  historySnapshotsDatabase: "sqlite/codex-history-snapshots.db",
+  devHistorySnapshotsDatabase: "sqlite/codex-history-snapshots-dev.db"
+} satisfies Required<CodexMetadataPaths>;
+const metadataKeys = Object.keys(codexFiles) as (keyof CodexMetadataPaths)[];
+
 export function getCodexMetadataPaths(home: string, options: CodexMemoryOptions = {}): CodexMetadataPaths {
   const root = path.join(home, ".codex");
-  return {
-    stateDatabase: path.join(root, "state_5.sqlite"),
-    sessionIndex: path.join(root, "session_index.jsonl"),
-    historyFile: path.join(root, "history.jsonl"),
-    globalStateFiles: [
-      path.join(root, ".codex-global-state.json"),
-      path.join(root, ".codex-global-state.json.bak")
-    ],
-    globalStateDatabase: path.join(root, ".codex-global-state.sqlite"),
-    threadHistoryDatabase: path.join(root, "thread_history_1.sqlite"),
-    logsDatabase: path.join(root, "logs_2.sqlite"),
-    goalsDatabase: path.join(root, "goals_1.sqlite"),
-    ...(options.includeMemories ? {
-      memoriesDatabase: path.join(root, "memories_1.sqlite"),
-      memoriesV2Database: path.join(root, "memories_v2_1.sqlite")
-    } : {}),
-    queueDatabase: path.join(root, "queue_1.sqlite"),
-    // App 依 BUILD_FLAVOR 命名：正式版無後綴，開發版加 -dev；兩者可能同時存在。
-    appDatabase: path.join(root, "sqlite", "codex.db"),
-    devAppDatabase: path.join(root, "sqlite", "codex-dev.db"),
-    threadSummariesDatabase: path.join(root, "sqlite", "codex-thread-summaries.db"),
-    devThreadSummariesDatabase: path.join(root, "sqlite", "codex-thread-summaries-dev.db"),
-    historySnapshotsDatabase: path.join(root, "sqlite", "codex-history-snapshots.db"),
-    devHistorySnapshotsDatabase: path.join(root, "sqlite", "codex-history-snapshots-dev.db")
-  };
+  return scopeCodexMetadata(mapCodexMetadataPaths(codexFiles, (file) => path.join(root, file)), options);
+}
+
+// 只處理已知欄位，維持固定順序。呼叫端也可能傳入含有 kind 等欄位的策略物件。
+export function mapCodexMetadataPaths(paths: CodexMetadataPaths, map: (file: string) => string): CodexMetadataPaths;
+export function mapCodexMetadataPaths(paths: Partial<CodexMetadataPaths>, map: (file: string) => string): Partial<CodexMetadataPaths>;
+export function mapCodexMetadataPaths(paths: Partial<CodexMetadataPaths>, map: (file: string) => string): Partial<CodexMetadataPaths> {
+  const mapped: Partial<CodexMetadataPaths> = {};
+  for (const key of metadataKeys) {
+    if (key === "globalStateFiles") mapped[key] = paths[key]?.map(map);
+    else if (paths[key] !== undefined) mapped[key] = map(paths[key]);
+  }
+  return mapped;
 }
 
 export function codexMetadataFiles(paths: Partial<CodexMetadataPaths>): string[] {
-  return [
-    paths.stateDatabase,
-    paths.sessionIndex,
-    paths.historyFile,
-    ...(paths.globalStateFiles ?? []),
-    paths.globalStateDatabase,
-    paths.threadHistoryDatabase,
-    paths.logsDatabase,
-    paths.goalsDatabase,
-    paths.memoriesDatabase,
-    paths.memoriesV2Database,
-    paths.queueDatabase,
-    paths.appDatabase,
-    paths.devAppDatabase,
-    paths.threadSummariesDatabase,
-    paths.devThreadSummariesDatabase,
-    paths.historySnapshotsDatabase,
-    paths.devHistorySnapshotsDatabase
-  ].filter((file): file is string => Boolean(file));
+  return metadataKeys.flatMap((key) => paths[key] ?? []).filter(Boolean);
+}
+
+export function codexJsonlIndexes(paths: Partial<CodexMetadataPaths>) {
+  return [[paths.sessionIndex, "index"], [paths.historyFile, "history"]] as const;
 }
 
 export async function assertKnownCodexDatabases(home: string): Promise<void> {

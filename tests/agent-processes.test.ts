@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderId } from "../src/cleaners/types.js";
-import { findRunningAgents, identifyAgent, parseAgentProcesses, readProcProcesses, stopAgents } from "../src/fs/agent-processes.js";
+import { assertAgentsStopped, findRunningAgents, identifyAgent, parseAgentProcesses, readProcProcesses, stopAgents } from "../src/fs/agent-processes.js";
 import { fixtureTemp, fixtureTrash, fixtureTrashSync } from "./helpers/fixture-trash.js";
 
 const psRunner = vi.hoisted(() => vi.fn());
@@ -453,6 +453,35 @@ async function addProc(proc: string, pid: number, item: { ppid: number; uid?: nu
 }
 
 describe("readProcProcesses", () => {
+  it.each([
+    ["/opt/bin/codex", "resume"],
+    ["/usr/bin/node", "--no-opt", "-r", "/proc/.reset", "/opt/node_modules/@openai/codex/bin/codex.js"],
+    ["/usr/bin/node", "/opt/node_modules/@openai/codex/bin/codex.js"]
+  ])("blocks only the translated agent and never signals Rosetta (%s)", async (...cmdline) => {
+    const proc = await procTree();
+    const options = { platform: "linux", uid: 1000, procRoot: proc };
+    const signal = vi.fn();
+    try {
+      await addProc(proc, 20, { ppid: 1, comm: "node", cmdline: ["node", "/app/cleaner.js"], exe: "/run/rosetta/rosetta" });
+      await addProc(proc, 30, { ppid: 1, comm: "codex", cmdline, exe: "/run/rosetta/rosetta" });
+      await expect(assertAgentsStopped(["codex"], options)).rejects.toThrow(/agent/i);
+      await expect(stopAgents(["codex"], { ...options, pid: 20, signal, sleep: async () => {} })).rejects.toThrow(/agent/i);
+      expect(signal).not.toHaveBeenCalled();
+      await expect(findRunningAgents(["copilot"], options)).resolves.toEqual([]);
+      await expect(findRunningAgents(["codex"], { ...options, uid: 1001 })).resolves.toEqual([]);
+    } finally { await fixtureTrash(path.dirname(proc), { recursive: true, force: true }); }
+  });
+
+  it("ignores agent paths passed as arguments to unrelated translated programs", async () => {
+    const proc = await procTree();
+    try {
+      await addProc(proc, 30, { ppid: 1, comm: "node", exe: "/run/rosetta/rosetta",
+        cmdline: ["node", "--no-opt", "-r", "/proc/.reset", "/app/other.js", "/opt/node_modules/@openai/codex/bin/codex.js"] });
+      await addProc(proc, 31, { ppid: 1, comm: "sh", exe: "/run/rosetta/rosetta", cmdline: ["sh", "-c", "codex"] });
+      await expect(findRunningAgents(["codex"], { platform: "linux", uid: 1000, procRoot: proc })).resolves.toEqual([]);
+    } finally { await fixtureTrash(path.dirname(proc), { recursive: true, force: true }); }
+  });
+
   it("parses comm, effective uid, cmdline, starttime, and executable names", async () => {
     const proc = await procTree();
     try {

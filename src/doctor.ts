@@ -149,6 +149,7 @@ async function procAvailable(): Promise<boolean> {
   try {
     await fs.readFile("/proc/self/stat");
     await fs.readdir("/proc/self/fd");
+    await fs.access("/proc/self/mountinfo", constants.R_OK);
     return true;
   } catch {
     return false;

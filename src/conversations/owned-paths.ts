@@ -1,14 +1,17 @@
-import { createReadStream, promises as fs } from "node:fs";
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { ScanEntry } from "../cleaners/types.js";
 import { containsPath, createPathWalkBudget, getCanonicalPath, getPathSnapshot, readDirectoryBounded } from "../fs/paths.js";
 import { annotateSQLiteGroups } from "../fs/scan.js";
-import { codexArtifactOwners, codexDirectArtifact, isCodexRolloutName, readCodexArtifactIds } from "./codex-artifacts.js";
+import { codexArtifactOwners, codexDirectArtifact, isCodexRolloutName, readCodexArtifactIds, validateCodexRolloutPath } from "./codex-artifacts.js";
 import type { ConversationRecord } from "./types.js";
 import { assertConversationId } from "./types.js";
-import { firstDate, firstString, isRecord, toError } from "./metadata-values.js";
+import { toError } from "./metadata-values.js";
+import { validateExactStoragePath, type OwnedPathValidation } from "./storage-paths.js";
 
-const MAX_ROLLOUT_HEADER_BYTES = 64 * 1024;
+export { validateCodexRolloutPath, type CodexRolloutValidation } from "./codex-artifacts.js";
+export { validateExactStoragePath, type OwnedPathValidation } from "./storage-paths.js";
+
 export const antigravityRoots = ["antigravity-cli", "antigravity-ide"] as const;
 export const antigravityDirectories = [
   "brain", "conversations", "implicit", "annotations", "scratch",
@@ -16,88 +19,14 @@ export const antigravityDirectories = [
 ] as const;
 const ANTIGRAVITY_SUFFIXES = ["", ".pb", ".pbtxt", ".db", ".db-wal", ".db-shm", ".db-journal"];
 
+function antigravitySuffixes(directory: string): string[] {
+  return directory === "brain" ? [""] : ANTIGRAVITY_SUFFIXES;
+}
+
 export function antigravityDataPaths(home: string, id: string): string[] {
   assertConversationId(id);
   return antigravityRoots.flatMap((root) => antigravityDirectories.flatMap((directory) =>
-    (directory === "brain" ? [id] : ANTIGRAVITY_SUFFIXES.map((suffix) => `${id}${suffix}`))
-      .map((entry) => path.join(home, ".gemini", root, directory, entry))));
-}
-
-interface CodexRolloutHeader {
-  id?: string;
-  workspace?: string;
-  updatedAt?: string;
-}
-
-export type CodexRolloutValidation =
-  | { status: "valid"; path: string; header: CodexRolloutHeader }
-  | { status: "missing" }
-  | { status: "invalid"; reason: string };
-
-export type OwnedPathValidation =
-  | { status: "valid"; path: string }
-  | { status: "missing" }
-  | { status: "invalid"; reason: string };
-
-async function readCodexRolloutHeader(file: string): Promise<CodexRolloutHeader> {
-  const stream = createReadStream(file, {
-    encoding: "utf8",
-    highWaterMark: 16 * 1024
-  });
-  let line = "";
-  let bytes = 0;
-  try {
-    for await (const chunk of stream) {
-      const text = String(chunk);
-      const end = text.indexOf("\n");
-      const part = end < 0 ? text : text.slice(0, end);
-      bytes += Buffer.byteLength(part, "utf8");
-      if (bytes > MAX_ROLLOUT_HEADER_BYTES) {
-        throw new Error(`The first rollout line exceeds the 64 KiB (${MAX_ROLLOUT_HEADER_BYTES} bytes) limit.`);
-      }
-      line += part;
-      if (end >= 0) break;
-    }
-  } finally {
-    stream.destroy();
-  }
-  if (!line.trim()) return {};
-
-  const value: unknown = JSON.parse(line.replace(/\r$/, ""));
-  if (!isRecord(value)) return {};
-  const payload = isRecord(value.payload) ? value.payload : value;
-  return {
-    id: firstString(payload, ["id", "session_id", "thread_id"]),
-    workspace: firstString(payload, ["cwd", "workspace"]),
-    updatedAt: firstDate(payload, ["timestamp", "updated_at", "created_at"]) ??
-      firstDate(value, ["timestamp"])
-  };
-}
-
-export async function validateCodexRolloutPath(
-  file: string,
-  home: string,
-  expectedId?: string
-): Promise<CodexRolloutValidation> {
-  const ownership = await inspectCodexRolloutStoragePath(file, home);
-  if (ownership.status !== "valid") return ownership;
-
-  let header: CodexRolloutHeader;
-  try {
-    header = await readCodexRolloutHeader(ownership.path);
-  } catch (error) {
-    return { status: "invalid", reason: `Cannot validate the first rollout line: ${toError(error).message}` };
-  }
-  if (!header.id) return { status: "invalid", reason: "The first rollout line is missing a complete conversation ID." };
-  try {
-    assertConversationId(header.id);
-  } catch (error) {
-    return { status: "invalid", reason: toError(error).message };
-  }
-  if (expectedId !== undefined && header.id !== expectedId) {
-    return { status: "invalid", reason: `First rollout line ID does not match the conversation ID (${header.id}).` };
-  }
-  return { status: "valid", path: ownership.path, header };
+    antigravitySuffixes(directory).map((suffix) => path.join(home, ".gemini", root, directory, id + suffix))));
 }
 
 export async function validateOwnedConversationPaths(
@@ -221,7 +150,9 @@ export async function assertCodexConversationsPathsUnchanged(
         if (checked.status === "valid" && checked.header.id) {
           rolloutIds.add(checked.header.id);
           actual.get(checked.header.id)?.add(checked.path);
-        } else rolloutIssues.push(checked.status === "invalid" ? checked.reason : `Codex rollout disappeared: ${file}`);
+          continue;
+        }
+        rolloutIssues.push(checked.status === "invalid" ? checked.reason : `Codex rollout disappeared: ${file}`);
         // 檔名明確指向所選 ID 時，不能把無法讀取的副本當成無關檔案。
         const rolloutName = entry.name.slice(0, -6);
         const identifies = conversations.some((item) => rolloutName === item.id || rolloutName.endsWith(`-${item.id}`));
@@ -307,11 +238,14 @@ export async function validateAntigravityDataPath(
   id: string,
   home: string
 ): Promise<OwnedPathValidation> {
-  for (const expected of antigravityDataPaths(home, id)) {
-    if (path.resolve(candidate) !== path.resolve(expected)) continue;
-    const root = path.join(home, ".gemini");
-    const parts = path.relative(root, expected).split(path.sep);
-    return validateExactStoragePath(candidate, root, parts, parts[1] === "brain" ? "directory" : "either");
+  assertConversationId(id);
+  const root = path.join(home, ".gemini");
+  const parts = path.relative(root, candidate).split(path.sep);
+  const [provider, directory, entry] = parts;
+  if (parts.length === 3 && antigravityRoots.some((name) => name === provider) &&
+      antigravityDirectories.some((name) => name === directory) &&
+      antigravitySuffixes(directory).some((suffix) => entry === id + suffix)) {
+    return validateExactStoragePath(candidate, root, parts, directory === "brain" ? "directory" : "either");
   }
   return { status: "invalid", reason: `Antigravity path does not exactly match the conversation ID: ${candidate}` };
 }
@@ -393,106 +327,6 @@ async function validateCodexArtifactPathWithIds(
   return { status: "invalid", reason: `Codex data path does not belong to the specified conversation: ${candidate}` };
 }
 
-async function inspectCodexRolloutStoragePath(
-  candidate: string,
-  home: string,
-): Promise<{ status: "valid"; path: string } | { status: "missing" } | { status: "invalid"; reason: string }> {
-  if (!path.isAbsolute(candidate)) {
-    return { status: "invalid", reason: `Rollout path must be absolute: ${candidate}` };
-  }
-  const storage = ["sessions", "archived_sessions"].find((name) => {
-    const root = path.join(home, ".codex", name);
-    const relative = path.relative(path.resolve(root), path.resolve(candidate));
-    return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) &&
-      !path.isAbsolute(relative) && isCodexRolloutName(relative);
-  });
-  if (!storage) return { status: "invalid", reason: `Rollout path is outside .codex/sessions or archived_sessions: ${candidate}` };
-  const relative = path.relative(path.resolve(path.join(home, ".codex", storage)), path.resolve(candidate));
-  const inspected = await validateExactStoragePath(candidate, path.join(home, ".codex"), [storage, ...relative.split(path.sep)], "file");
-  if (inspected.status === "invalid") return inspected;
-  if (inspected.status === "missing") return inspected;
-  return { status: "valid", path: inspected.path };
-}
-
-export async function validateExactStoragePath(
-  candidate: string,
-  base: string,
-  relativeParts: string[],
-  expectedKind: "file" | "directory" | "either"
-): Promise<OwnedPathValidation> {
-  if (!path.isAbsolute(candidate) || relativeParts.some((part) => !part || part === "." || part === "..")) {
-    return { status: "invalid", reason: `Invalid data path format: ${candidate}` };
-  }
-  const canonicalHome = await fs.realpath(path.dirname(base)).catch(() => path.resolve(path.dirname(base)));
-  const relativeBase = path.relative(path.resolve(path.dirname(base)), path.resolve(base));
-  const root = path.resolve(path.dirname(base), relativeBase);
-  const expectedCanonicalPath = path.resolve(canonicalHome, relativeBase, ...relativeParts);
-  // realpath 結果與預期完全相同時，每一層祖先必然是真實目錄而非連結，可省去逐層 lstat；
-  // 其他情況一律交由完整檢查判定，拒絕原因維持不變。走訪深層目錄時因此不再是 O(depth²)。
-  if (path.resolve(candidate) === path.join(root, ...relativeParts) &&
-      await matchesCanonicalPath(candidate, expectedCanonicalPath, expectedKind)) {
-    return { status: "valid", path: expectedCanonicalPath };
-  }
-  let current = root;
-  try {
-    const rootInfo = await fs.lstat(current);
-    if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
-      return { status: "invalid", reason: `Refusing a symbolic link or non-directory storage root: ${current}` };
-    }
-    for (const part of relativeParts) {
-      current = path.join(current, part);
-      let info;
-      try {
-        info = await fs.lstat(current);
-      } catch (error) {
-        if (isMissing(error)) return { status: "missing" };
-        throw error;
-      }
-      if (info.isSymbolicLink()) return { status: "invalid", reason: `Refusing a symbolic link data path: ${current}` };
-      if (current !== path.resolve(candidate) && !info.isDirectory()) {
-        return { status: "invalid", reason: `An intermediate data path component is not a directory: ${current}` };
-      }
-      if (current === path.resolve(candidate)) {
-        const isFile = info.isFile();
-        const isDirectory = info.isDirectory();
-        if (expectedKind === "file" && !isFile) {
-          return { status: "invalid", reason: `Data path must be a regular file: ${current}` };
-        }
-        if (expectedKind === "directory" && !isDirectory) {
-          return { status: "invalid", reason: `Data path must be a directory: ${current}` };
-        }
-        if (expectedKind === "either" && !isFile && !isDirectory) {
-          return { status: "invalid", reason: `Refusing a special-file data path: ${current}` };
-        }
-      }
-    }
-    const canonicalPath = await fs.realpath(candidate);
-    if (canonicalPath !== expectedCanonicalPath) {
-      return { status: "invalid", reason: `Canonical path was redirected: ${candidate}` };
-    }
-    return { status: "valid", path: canonicalPath };
-  } catch (error) {
-    if (isMissing(error)) return { status: "missing" };
-    return { status: "invalid", reason: `Cannot validate data path ${candidate}: ${toError(error).message}` };
-  }
-}
-
-async function matchesCanonicalPath(
-  candidate: string,
-  expectedCanonicalPath: string,
-  expectedKind: "file" | "directory" | "either"
-): Promise<boolean> {
-  try {
-    const info = await fs.lstat(candidate);
-    if (info.isSymbolicLink()) return false;
-    const kindMatches = expectedKind === "file" ? info.isFile()
-      : expectedKind === "directory" ? info.isDirectory() : info.isFile() || info.isDirectory();
-    return kindMatches && await fs.realpath(candidate) === expectedCanonicalPath;
-  } catch {
-    return false;
-  }
-}
-
 export function isValidStorageMonth(value: string): boolean {
   return /^(0[1-9]|1[0-2])$/.test(value);
 }
@@ -502,10 +336,6 @@ export function isValidStorageDate(year: string, month: string, day: string): bo
   const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   return date.getUTCFullYear() === Number(year) && date.getUTCMonth() + 1 === Number(month) &&
     date.getUTCDate() === Number(day);
-}
-
-function isMissing(error: unknown): boolean {
-  return isRecord(error) && error.code === "ENOENT";
 }
 
 export async function scanConversationPaths(

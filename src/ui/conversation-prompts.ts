@@ -58,7 +58,7 @@ export const selectConversationAgent = createPrompt<
     if (key.name === "escape") {
       setStatus("done");
       done(undefined);
-    } else if (isEnterKey(key) || isYesKey(key)) {
+    } else if (isEnterKey(key) || isPlainKey(key, "y")) {
       select(active);
     } else if (isUpKey(key) || isDownKey(key)) {
       const offset = isUpKey(key) ? -1 : 1;
@@ -92,12 +92,12 @@ export const selectConversations = createPrompt<
 >((config, done) => {
   const [status, setStatus] = useState<"idle" | "done">("idle");
   const [items, setItems] = useState<CheckboxItem[]>(
-    config.choices.map((choice) => ({ ...choice, checked: false }))
+    () => config.choices.map((choice) => ({ ...choice, checked: false }))
   );
   const [active, setActive] = useState(0);
   const [error, setError] = useState<string>();
   const [cancelled, setCancelled] = useState(false);
-  const selected = items.filter((item) => item.checked && !item.disabled);
+  const selected = () => items.filter((item) => item.checked && !item.disabled);
 
   const toggle = (index: number): void => {
     const item = items[index];
@@ -118,9 +118,9 @@ export const selectConversations = createPrompt<
       setCancelled(true);
       setStatus("done");
       done(undefined);
-    } else if (isEnterKey(key) || isYesKey(key)) {
+    } else if (isEnterKey(key) || isPlainKey(key, "y")) {
       setStatus("done");
-      done(selected.map((item) => item.value));
+      done(selected().map((item) => item.value));
     } else if (isUpKey(key) || isDownKey(key)) {
       setError(undefined);
       const offset = isUpKey(key) ? -1 : 1;
@@ -128,10 +128,10 @@ export const selectConversations = createPrompt<
       setActive(next);
     } else if (isSpaceKey(key)) {
       toggle(active);
-    } else if (key.name === "a") {
+    } else if (isPlainKey(key, "a")) {
       const shouldSelect = items.some((item) => !item.disabled && !item.checked);
       setItems(items.map((item) => item.disabled ? item : { ...item, checked: shouldSelect }));
-    } else if (key.name === "i") {
+    } else if (isPlainKey(key, "i")) {
       setItems(items.map((item) => item.disabled ? item : { ...item, checked: !item.checked }));
     } else if (isNumberKey(key)) {
       toggle(Number(key.name) - 1);
@@ -140,7 +140,7 @@ export const selectConversations = createPrompt<
 
   const prefix = usePrefix({ status });
   if (status === "done") {
-    const answer = cancelled ? "Selection cancelled" : selected.map((item) => item.name).join(", ");
+    const answer = cancelled ? "Selection cancelled" : selected().map((item) => item.name).join(", ");
     return `${prefix} ${config.message} ${answer}`.trimEnd();
   }
   const page = usePagination({
@@ -174,7 +174,7 @@ export const confirmConversationDeletion = createPrompt<
     };
     if (key.name === "escape" || key.name === "n") {
       finish(false);
-    } else if (isYesKey(key)) {
+    } else if (isPlainKey(key, "y")) {
       finish(true);
     } else if (isEnterKey(key)) {
       finish(false);
@@ -188,8 +188,8 @@ export const confirmConversationDeletion = createPrompt<
   return `${prefix} ${config.message} (y/N)  y Confirm • n/Esc Cancel`;
 });
 
-function isYesKey(key: { name: string; ctrl: boolean; meta?: boolean }): boolean {
-  return key.name === "y" && !key.ctrl && !key.meta;
+function isPlainKey(key: { name: string; ctrl: boolean; meta?: boolean }, name: string): boolean {
+  return key.name === name && !key.ctrl && !key.meta;
 }
 
 function nextIndex(current: number, offset: number, length: number): number {

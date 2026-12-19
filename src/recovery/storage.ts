@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import type { FileHandle } from "node:fs/promises";
-import { containsPath } from "../fs/paths.js";
+import { containsPath, readBoundedFile } from "../fs/paths.js";
+
+const privateFileLimit = 32 * 1024 * 1024;
 
 export function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
@@ -43,7 +46,7 @@ export async function privateDirectory(home: string, directory: string, create =
 
 export async function openPrivateFile(home: string, file: string): Promise<FileHandle> {
   await privateDirectory(home, path.dirname(file));
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
     const current = await fs.lstat(file);
@@ -62,8 +65,9 @@ export async function openPrivateFile(home: string, file: string): Promise<FileH
 export async function readPrivateFile(home: string, file: string): Promise<Buffer> {
   const handle = await openPrivateFile(home, file);
   try {
-    if ((await handle.stat()).size > 32 * 1024 * 1024) throw new Error("Recovery record exceeds the size limit.");
-    return await handle.readFile();
+    const contents = await readBoundedFile(handle, privateFileLimit, "Recovery record exceeds the size limit.");
+    if (!isUtf8(contents)) throw new Error("Recovery record contains invalid UTF-8.");
+    return contents;
   } finally {
     await handle.close();
   }
@@ -85,6 +89,8 @@ export async function syncDirectory(directory: string): Promise<void> {
 }
 
 export async function writePrivateSnapshot(home: string, file: string, value: unknown): Promise<void> {
+  const serialized = `${JSON.stringify(value, null, 2)}\n`;
+  if (Buffer.byteLength(serialized) > privateFileLimit) throw new Error("Recovery record exceeds the size limit.");
   await privateDirectory(home, path.dirname(file));
   try {
     const existing = await openPrivateFile(home, file);
@@ -95,7 +101,7 @@ export async function writePrivateSnapshot(home: string, file: string, value: un
   const temporary = path.join(path.dirname(file), `${randomUUID()}.tmp`);
   const handle = await fs.open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
   try {
-    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`);
+    await handle.writeFile(serialized);
     await handle.sync();
   } finally {
     await handle.close();

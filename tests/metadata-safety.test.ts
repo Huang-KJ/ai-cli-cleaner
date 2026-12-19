@@ -18,6 +18,7 @@ import {
   prepareCodexThreadsMetadata
 } from "../src/conversations/codex-metadata.js";
 import { deleteConversations as deleteAntigravity } from "../src/conversations/delete.js";
+import { codexMetadataFiles, getCodexMetadataPaths } from "../src/conversations/codex-paths.js";
 import type { ConversationRecord } from "../src/conversations/types.js";
 
 const temporaryDirectories: string[] = [];
@@ -29,6 +30,35 @@ afterEach(async () => {
 });
 
 describe("metadata safety", () => {
+  it("enumerates only known Codex files in plan order, regardless of caller property order", () => {
+    const paths = getCodexMetadataPaths("/example", { includeMemories: true });
+    const reordered = { kind: "codex", extra: "/unrelated", ...Object.fromEntries(Object.entries(paths).reverse()) };
+    const expected = [
+      "state_5.sqlite", "session_index.jsonl", "history.jsonl", ".codex-global-state.json",
+      ".codex-global-state.json.bak", ".codex-global-state.sqlite", "thread_history_1.sqlite",
+      "logs_2.sqlite", "goals_1.sqlite", "memories_1.sqlite", "memories_v2_1.sqlite", "queue_1.sqlite",
+      "sqlite/codex.db", "sqlite/codex-dev.db", "sqlite/codex-thread-summaries.db",
+      "sqlite/codex-thread-summaries-dev.db", "sqlite/codex-history-snapshots.db",
+      "sqlite/codex-history-snapshots-dev.db"
+    ].map((file) => path.join("/example/.codex", file));
+    expect(codexMetadataFiles({ ...reordered, stateDatabase: paths.stateDatabase })).toEqual(expected);
+    expect(codexMetadataFiles(getCodexMetadataPaths("/example"))).toEqual(expected.filter((file) => !file.includes("memories")));
+    expect(codexMetadataFiles({ historyFile: "history", globalStateFiles: ["first", "second"] }))
+      .toEqual(["history", "first", "second"]);
+  });
+
+  it.each(["{broken", '{"id":"a","id":"b"}'])("reports later JSONL structure errors before invalid IDs: %s", async (line) => {
+    const home = await makeHome();
+    const paths = getCodexMetadataPaths(home);
+    await fs.mkdir(path.dirname(paths.sessionIndex));
+    const original = `{"id":123}\n\n${line}\n`;
+    await fs.writeFile(paths.sessionIndex, original);
+    const reason = line === "{broken" ? /Invalid Codex JSONL at line 3/ : /line 3.*duplicate keys/;
+    await expect(prepareCodexConversationMetadata(home, mockTrash)).rejects.toThrow(reason);
+    await expect(prepareCodexThreadsMetadata(home, paths, ["selected"], mockTrash)).rejects.toThrow(reason);
+    expect(await fs.readFile(paths.sessionIndex, "utf8")).toBe(original);
+  });
+
   it("keeps a concurrent metadata edit and removes the temporary rewrite before replacement", async () => {
     const home = await makeHome();
     const root = path.join(home, ".codex");

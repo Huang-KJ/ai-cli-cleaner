@@ -101,12 +101,18 @@ export async function claimPaths(
   capture(directory, anchors, privateRoot, true);
   const mapped = new Map<string, string>();
   const seen = new Set<string>();
+  const ancestors = new Set<string>();
   const records = targets.map((target, index) => {
     if (!path.isAbsolute(target.path) || path.resolve(target.path) !== target.path || !containsPath(home, target.path) || path.resolve(target.path) === path.resolve(home)) {
       throw new Error("Claim sources must be normalized paths inside the approved home.");
     }
     const source = path.join(canonical, path.relative(home, target.path));
-    if (seen.has(source) || [...seen].some((other) => containsPath(other, source) || containsPath(source, other))) throw new Error("Claim sources cannot overlap.");
+    // 已正規化的路徑只需比對自身與祖先。實體目錄身分仍由 capture 逐次重查。
+    if (seen.has(source) || ancestors.has(source)) throw new Error("Claim sources cannot overlap.");
+    for (let dir = path.dirname(source); dir !== canonical && !ancestors.has(dir); dir = path.dirname(dir)) {
+      if (seen.has(dir)) throw new Error("Claim sources cannot overlap.");
+      ancestors.add(dir);
+    }
     seen.add(source);
     let parent = path.dirname(source);
     let missingLeaf: string | undefined;

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { containsPath, isMissingPath } from "./paths.js";
+import { containsPath, createPathWalkBudget, isMissingPath, readDirectoryBounded } from "./paths.js";
 import { systemTools, toolEnvironment, trustedToolPath } from "./trusted-tools.js";
 
 const execFileAsync = promisify(execFile);
@@ -107,6 +107,9 @@ async function findProcOpenPaths(paths: string[], procRoot: string): Promise<Ope
 
   const snapshot = await readProcOpenPaths(procRoot);
   if (!snapshot) return { supported: false, openPaths: [] };
+  let mounts: Map<string, ProcMount>;
+  try { mounts = await readProcMounts(procRoot); }
+  catch { return { supported: false, openPaths: [] }; }
   const opened = snapshot.paths;
   const canonical = async (target: string): Promise<string[]> => {
     try {
@@ -126,20 +129,71 @@ async function findProcOpenPaths(paths: string[], procRoot: string): Promise<Ope
     }
     // bind mount、容器或其他掛載命名空間的別名路徑字串不同，改以裝置與 inode 比對。
     const identity = await fileIdentity(file);
-    if (identity !== undefined && snapshot.identities.has(identity)) openPaths.push(file);
+    if (!identity) continue;
+    if (isOpenIdentity(snapshot, mounts, aliases.at(-1)!, identity)) openPaths.push(file);
   }
-  for (const directory of directories) {
-    const roots = await canonical(directory);
-    for (const item of opened) {
-      if (roots.some((root) => containsPath(root, item))) openPaths.push(item);
+  if (directories.length) {
+    const mapped = [...opened].map((item) => ({ item, location: mountLocation(mounts, item) }));
+    const budget = createPathWalkBudget();
+    // 其他掛載命名空間的別名不一定出現在本行程的 mountinfo，逐一比對實際物件。
+    const checkTree = async (target: string, depth: number): Promise<void> => {
+      const info = await fs.lstat(target, { bigint: true });
+      if (info.isSymbolicLink()) return;
+      if (isOpenIdentity(snapshot, mounts, target, info)) openPaths.push(target);
+      if (!info.isDirectory()) return;
+      for await (const entry of readDirectoryBounded(target, budget, depth)) {
+        await checkTree(path.join(target, entry.name), depth + 1);
+      }
+    };
+    for (const directory of directories) {
+      const roots = await canonical(directory);
+      const real = roots.at(-1)!;
+      const rootLocation = mountLocation(mounts, real);
+      for (const { item, location } of mapped) {
+        if (roots.some((root) => containsPath(root, item))) openPaths.push(item);
+        else if (rootLocation.device === location.device && containsPath(rootLocation.root, location.root)) {
+          openPaths.push(path.join(real, path.relative(rootLocation.root, location.root)));
+        }
+      }
+      if (snapshot.identities.size || snapshot.mappings.size) {
+        try { await checkTree(real, 0); }
+        catch { return { supported: false, openPaths: [] }; }
+      }
     }
   }
   return { supported: true, openPaths: [...new Set(openPaths)] };
 }
 
-const procMapsLimit = 8 * 1024 * 1024;
+const procReadLimit = 8 * 1024 * 1024;
 
 class ProcIncomplete extends Error {}
+interface ProcMount { device: string; root: string }
+
+// 以裝置及檔案系統內的相對位置比對 bind mount，避免只比對掛載點字串而漏掉目錄內的開檔。
+async function readProcMounts(procRoot: string): Promise<Map<string, ProcMount>> {
+  const data = await readLimited(path.join(procRoot, "self", "mountinfo"), procReadLimit);
+  const mounts = new Map<string, ProcMount>();
+  const decode = (value: string) => value.replace(/\\(040|011|012|134)/g,
+    (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+  for (const line of data.split("\n")) {
+    if (!line) continue;
+    const match = /^\d+ \d+ (\d+:\d+) ([^ ]+) (\/[^ ]*) /.exec(line);
+    if (!match || !line.includes(" - ")) throw new ProcIncomplete("Invalid mount information.");
+    mounts.set(decode(match[3]!), { device: match[1]!, root: decode(match[2]!) });
+  }
+  if (!mounts.has("/")) throw new ProcIncomplete("Missing root mount.");
+  return mounts;
+}
+
+function mountLocation(mounts: Map<string, ProcMount>, target: string): ProcMount {
+  // 先找最深的掛載點，再退回已驗證的根掛載。
+  for (let parent = target; parent !== "/"; parent = path.dirname(parent)) {
+    const mount = mounts.get(parent);
+    if (mount) return { device: mount.device, root: path.join(mount.root, path.relative(parent, target)) };
+  }
+  const mount = mounts.get("/")!;
+  return { device: mount.device, root: path.join(mount.root, target) };
+}
 
 // 行程已結束（ENOENT/ESRCH）或不可檢視（EACCES/EPERM，例如其他使用者）時略過該項目。
 function skippableProcError(error: unknown): boolean {
@@ -162,8 +216,7 @@ async function readLimited(file: string, limit: number): Promise<string> {
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
       if (bytesRead === 0) break;
       size += bytesRead;
-      // 超過上限的 maps 無法完整比對，視為結果不完整。
-      if (size > limit) throw new ProcIncomplete("Process memory map exceeds the read limit.");
+      if (size > limit) throw new ProcIncomplete("Process information exceeds the read limit.");
       chunks.push(buffer.subarray(0, bytesRead));
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -172,10 +225,9 @@ async function readLimited(file: string, limit: number): Promise<string> {
   }
 }
 
-async function fileIdentity(file: string): Promise<string | undefined> {
+async function fileIdentity(file: string) {
   try {
-    const info = await fs.stat(file, { bigint: true });
-    return `${info.dev}:${info.ino}`;
+    return await fs.stat(file, { bigint: true });
   } catch (error) {
     if (isMissingPath(error)) return undefined;
     throw error;
@@ -186,6 +238,18 @@ interface ProcOpenSnapshot {
   paths: Set<string>;
   // fd 實際指向物件的 dev:ino，涵蓋其他掛載命名空間看到的路徑。
   identities: Set<string>;
+  // maps 的裝置號與 mountinfo 同源，可比對已關閉 fd 的記憶體映射。
+  mappings: Set<string>;
+}
+
+function isOpenIdentity(
+  snapshot: ProcOpenSnapshot,
+  mounts: Map<string, ProcMount>,
+  target: string,
+  info: { dev: bigint; ino: bigint }
+): boolean {
+  if (snapshot.identities.has(`${info.dev}:${info.ino}`)) return true;
+  return snapshot.mappings.size > 0 && snapshot.mappings.has(`${mountLocation(mounts, target).device}:${info.ino}`);
 }
 
 // 收集所有可檢視行程的 cwd、exe、fd 與 maps 路徑；結果不完整時回傳 undefined。
@@ -198,6 +262,7 @@ async function readProcOpenPaths(procRoot: string): Promise<ProcOpenSnapshot | u
   }
   const opened = new Set<string>();
   const identities = new Set<string>();
+  const mappings = new Set<string>();
   const add = (link: string | undefined): void => {
     const target = link === undefined ? undefined : openTarget(link);
     if (target !== undefined) opened.add(target);
@@ -230,18 +295,23 @@ async function readProcOpenPaths(procRoot: string): Promise<ProcOpenSnapshot | u
           if (info) identities.add(`${info.dev}:${info.ino}`);
         }));
       }
-      const maps = await optional(() => readLimited(path.join(base, "maps"), procMapsLimit));
+      const maps = await optional(() => readLimited(path.join(base, "maps"), procReadLimit));
       for (const line of maps?.split("\n") ?? []) {
-        // 第 6 欄起為路徑，可能含空白。
-        const mapped = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\/.*)$/.exec(line)?.[1];
-        if (mapped !== undefined) add(mapped);
+        // maps 以十六進位列出裝置號，mountinfo 使用十進位。inode 維持完整的十進位文字。
+        const mapped = /^\S+\s+\S+\s+\S+\s+([\da-f]+):([\da-f]+)\s+(\d+)\s+(\/.*)$/i.exec(line);
+        if (!mapped) continue;
+        const [, major, minor, inode, file] = mapped;
+        if (inode !== "0") mappings.add(`${parseInt(major!, 16)}:${parseInt(minor!, 16)}:${inode}`);
+        add(file);
+        // maps 將換行顯示為反斜線加 012，無法與同名純文字區分，兩種路徑都要檢查。
+        if (file!.includes("\\012")) add(file!.replaceAll("\\012", "\n"));
       }
     }
   } catch {
     // 其他錯誤代表無法確認完整的開檔狀態。
     return undefined;
   }
-  return readableFds ? { paths: opened, identities } : undefined;
+  return readableFds ? { paths: opened, identities, mappings } : undefined;
 }
 
 export function parseLsofOutput(output: string): string[] {

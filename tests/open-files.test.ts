@@ -1,8 +1,9 @@
 import { fixtureTrash, fixtureTemp } from "./helpers/fixture-trash.js";
-import { chmod, link, mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, open, realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readProcProcesses } from "../src/fs/agent-processes.js";
 import {
   findOpenPaths,
   getLsofFailureResult,
@@ -139,6 +140,25 @@ describe("open file detection", () => {
 });
 
 describe("Linux procfs open file detection", () => {
+  it.skipIf(process.platform !== "linux")("tracks a real descriptor through a hard link until close", async () => {
+    const root = await fixtureTemp(path.join(tmpdir(), "ai-cli-cleaner-proc-"));
+    tempDirectories.push(root);
+    // 只讀本測試行程的真實 procfs，避免依賴其他行程的狀態或權限。
+    await symlink("/proc/self", path.join(root, String(process.pid)));
+    await symlink("/proc/self", path.join(root, "self"));
+    const [self] = await readProcProcesses(root);
+    expect(self).toMatchObject({ pid: process.pid, uid: process.geteuid!(), ppid: process.ppid });
+    const file = path.join(root, "open.db");
+    const alias = path.join(root, "other.db");
+    await writeFile(file, "data");
+    await link(file, alias);
+    const handle = await open(file, "r");
+    try {
+      expect(await findOpenPaths([alias], "linux", undefined, root)).toEqual({ supported: true, openPaths: [alias] });
+    } finally { await handle.close(); }
+    expect(await findOpenPaths([alias], "linux", undefined, root)).toEqual({ supported: true, openPaths: [] });
+  });
+
   // 合成 proc 樹，讓 macOS 也能驗證 Linux 的比對語意。
   async function procFixture() {
     const root = await fixtureTemp(path.join(tmpdir(), "ai-cli-cleaner-proc-"));
@@ -154,7 +174,10 @@ describe("Linux procfs open file detection", () => {
       for (const [name, target] of Object.entries(links)) await symlink(target, path.join(proc, pid, name));
       await writeFile(path.join(proc, pid, "maps"), maps);
     };
-    return { root, data, proc, canonicalData, addProcess };
+    await mkdir(path.join(proc, "self"));
+    const mountinfo = path.join(proc, "self", "mountinfo");
+    await writeFile(mountinfo, "1 0 8:1 / / rw - ext4 /dev/root rw\n");
+    return { root, data, proc, canonicalData, addProcess, mountinfo };
   }
 
   it("reports the caller's file path when a descriptor uses the canonical path", async () => {
@@ -164,7 +187,6 @@ describe("Linux procfs open file detection", () => {
     await writeFile(file, "db");
     await writeFile(other, "db");
     await addProcess("123", { "fd/3": path.join(canonicalData, "actual", "state.db"), "fd/4": "socket:[42]", cwd: "/" });
-    await mkdir(path.join(proc, "self"));
     expect(await findOpenPaths([file, other], "linux", undefined, proc)).toEqual({ supported: true, openPaths: [file] });
   });
 
@@ -181,6 +203,33 @@ describe("Linux procfs open file detection", () => {
     expect(await findOpenPaths([file, other], "linux", undefined, proc)).toEqual({ supported: true, openPaths: [file] });
   });
 
+  it("checks descendant identities for descriptors and mappings outside the directory", async () => {
+    const { data, proc, canonicalData, addProcess } = await procFixture();
+    const root = path.join(canonicalData, "actual");
+    const file = path.join(root, "sessions", "active.jsonl");
+    const mapped = path.join(root, "sessions", "mapped.db");
+    const view = path.join(data, "other-view.jsonl");
+    await writeFile(file, "session");
+    await link(file, view);
+    await writeFile(mapped, "db");
+    const { ino } = await stat(mapped, { bigint: true });
+    await addProcess("123", { "fd/3": view }, `7f00-7f10 r--p 00000000 08:01 ${ino}  /elsewhere/view.db\n`);
+    const result = await findOpenPaths([root], "linux", undefined, proc);
+    expect(result.supported).toBe(true);
+    expect(result.openPaths.sort()).toEqual([file, mapped].sort());
+  });
+
+  it("does not follow descendant symlinks to unrelated open files", async () => {
+    const { data, proc, addProcess } = await procFixture();
+    const root = path.join(data, "actual");
+    const outside = path.join(data, "outside.db");
+    await writeFile(outside, "db");
+    await symlink(data, path.join(root, "sessions", "loop"));
+    await symlink(outside, path.join(root, "sessions", "outside.db"));
+    await addProcess("123", { "fd/3": outside });
+    expect(await findOpenPaths([root], "linux", undefined, proc)).toEqual({ supported: true, openPaths: [] });
+  });
+
   it("reports open paths inside a directory from descriptors, cwd, exe, and maps", async () => {
     const { data, proc, canonicalData, addProcess } = await procFixture();
     const directory = path.join(data, "alias", "sessions");
@@ -193,6 +242,44 @@ describe("Linux procfs open file detection", () => {
     const result = await findOpenPaths([directory], "linux", undefined, proc);
     expect(result.supported).toBe(true);
     expect(result.openPaths.sort()).toEqual([inside, `${inside}/active.jsonl`, `${inside}/bin/agent`, `${inside}/lib name.so`, `${inside}/removed.jsonl`].sort());
+  });
+
+  it("checks directory contents through bind mounts including subtrees and escaped spaces", async () => {
+    const { data, canonicalData, proc, addProcess, mountinfo } = await procFixture();
+    const directory = path.join(data, "alias", "sessions");
+    const target = path.join(canonicalData, "actual").replaceAll(" ", "\\040");
+    await writeFile(mountinfo, [
+      "1 0 8:1 / / rw - ext4 /dev/root rw",
+      `2 1 8:2 /work ${target} rw - ext4 /dev/work rw`,
+      "3 1 8:2 /work/sessions /other\\040view rw - ext4 /dev/work rw",
+      "4 1 8:3 /work/sessions /unrelated rw - ext4 /dev/other rw",
+      "5 1 8:2 /work/sessions-old /sibling rw - ext4 /dev/work rw"
+    ].join("\n") + "\n");
+    await addProcess("123", { "fd/3": "/other view/active.log", "fd/4": "/unrelated/other.log", "fd/5": "/sibling/file" });
+    expect(await findOpenPaths([directory], "linux", undefined, proc))
+      .toEqual({ supported: true, openPaths: [path.join(canonicalData, "actual", "sessions", "active.log")] });
+  });
+
+  it.each(["alias.db", "first\nsecond.db", "report (deleted)"])(
+    "matches a file mapped without a descriptor by mount device and inode: %j", async (name) => {
+      const { data, proc, addProcess, mountinfo } = await procFixture();
+      const file = path.join(data, name);
+      await writeFile(file, "db");
+      const { ino } = await stat(file, { bigint: true });
+      await writeFile(mountinfo, "1 0 0:46 / / rw - ext4 /dev/root rw\n");
+      const mapped = name === "alias.db" ? "/other/view.db" : file.replaceAll("\n", "\\012");
+      await addProcess("123", {}, `7f00-7f10 r--p 00000000 00:2e ${ino}  ${mapped}\n`);
+      expect(await findOpenPaths([file], "linux", undefined, proc)).toEqual({ supported: true, openPaths: [file] });
+      await writeFile(path.join(proc, "123", "maps"), `7f00-7f10 r--p 00000000 00:2f ${ino}  /unrelated.db\n`);
+      expect(await findOpenPaths([file], "linux", undefined, proc)).toEqual({ supported: true, openPaths: [] });
+    }
+  );
+
+  it("refuses a directory check when mount information is incomplete", async () => {
+    const { data, proc, addProcess, mountinfo } = await procFixture();
+    await addProcess("123", { cwd: "/" });
+    await writeFile(mountinfo, "bad mount record\n");
+    expect(await findOpenPaths([data], "linux", undefined, proc)).toEqual({ supported: false, openPaths: [] });
   });
 
   it("skips missing targets without reading procfs", async () => {

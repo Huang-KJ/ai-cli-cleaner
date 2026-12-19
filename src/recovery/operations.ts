@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import type { TrashFn } from "../cleaners/clean.js";
 import { containsPath, getCanonicalPath } from "../fs/paths.js";
-import { isMissing, openPrivateFile, privateDirectory, readPrivateFile, trustedHome, writePrivateSnapshot } from "./storage.js";
+import { isMissing, openPrivateFile, privateDirectory, readPrivateFile, syncDirectory, trustedHome, writePrivateSnapshot } from "./storage.js";
 
 export type OperationStatus = "incomplete" | "succeeded" | "failed" | "partial";
 export type MetadataStage = "planned" | "preparing" | "backed-up" | "writing" | "written" | "possibly-partial" | "released";
@@ -70,14 +70,28 @@ export async function withOperation<T>(options: {
   await trustedHome(home);
   if (!options.target.length || options.target.some((target) => !providers.has(target))) throw new Error("Unsupported operation target.");
   const id = randomUUID();
-  const directory = path.join(home, ".ai-cli-cleaner", "operations", id);
-  await privateDirectory(home, directory, true);
+  const stateRoot = path.join(home, ".ai-cli-cleaner");
+  const root = path.join(stateRoot, "operations");
+  const directory = path.join(root, id);
+  const staging = path.join(stateRoot, `.operation-${id}`);
+  const stagedFile = path.join(staging, "operation.json");
+  await privateDirectory(home, root, true);
+  await fs.mkdir(staging, { mode: 0o700 });
+  await privateDirectory(home, staging);
+  await syncDirectory(stateRoot);
   const now = new Date().toISOString();
   const record: OperationRecord = { formatVersion: 1, id, kind: options.kind, target: [...new Set(options.target)],
     startedAt: now, updatedAt: now, status: "incomplete", phase: "started", plannedPaths: [], movedPaths: [],
     uncertainPaths: [], remainingPaths: [], metadata: [], helperFailed: false };
-  const operation: OperationContext = { home, file: path.join(directory, "operation.json"), record, queue: Promise.resolve() };
+  const operation: OperationContext = { home, file: stagedFile, record, queue: Promise.resolve() };
   await persist(operation);
+  // 首份日誌同步完成才整個移入清單，避免中斷時出現缺檔的操作目錄。
+  await privateDirectory(home, staging);
+  await privateDirectory(home, root);
+  await fs.rename(staging, directory);
+  await syncDirectory(root);
+  await syncDirectory(stateRoot);
+  operation.file = path.join(directory, "operation.json");
   return context.run(operation, async () => {
     try {
       const result = await execute();
@@ -133,7 +147,7 @@ export function wrapOperationTrash(trash: TrashFn): TrashFn {
     const operation = context.getStore();
     if (!operation) return trash(paths, expected);
     assertMutationAllowed(operation);
-    const selected = [...new Set(paths)];
+    const selected = new Set(paths);
     for (const file of selected) {
       await assertHomePath(operation.home, file);
       await fs.lstat(file);
@@ -143,7 +157,7 @@ export function wrapOperationTrash(trash: TrashFn): TrashFn {
     operation.record.phase = "trash-intent";
     await persist(operation);
     let failure: unknown;
-    try { await trash(selected, expected); } catch (error) { failure = error; }
+    try { await trash([...selected], expected); } catch (error) { failure = error; }
     const moved: string[] = [];
     const remaining: string[] = [];
     const uncertain: string[] = [];
@@ -159,8 +173,8 @@ export function wrapOperationTrash(trash: TrashFn): TrashFn {
     }
     if (failure) uncertain.push(...moved);
     operation.record.movedPaths = [...new Set([...operation.record.movedPaths, ...moved])];
-    operation.record.remainingPaths = [...new Set([...operation.record.remainingPaths.filter((file) => !selected.includes(file)), ...remaining])];
-    operation.record.uncertainPaths = [...new Set([...operation.record.uncertainPaths.filter((file) => !selected.includes(file)), ...uncertain])];
+    operation.record.remainingPaths = [...new Set([...operation.record.remainingPaths.filter((file) => !selected.has(file)), ...remaining])];
+    operation.record.uncertainPaths = [...new Set([...operation.record.uncertainPaths.filter((file) => !selected.has(file)), ...uncertain])];
     operation.record.helperFailed ||= Boolean(failure);
     operation.record.phase = "trash-observed";
     await persist(operation);
@@ -336,6 +350,7 @@ async function inspectBackups(operation: OperationRecord, home: string): Promise
       manifest.recoveryDirectory !== directory || typeof manifest.createdAt !== "string" || !stringArray(manifest.conversationIds) ||
       !Array.isArray(manifest.files) || !stringArray(manifest.recoveryInstructions)) throw new Error("Manifest format is invalid or has been modified.");
     const seen = new Set<string>();
+    const planned = new Set(metadata.paths);
     for (const entry of manifest.files) {
       if (!isRecord(entry) || typeof entry.originalPath !== "string" || typeof entry.backupPath !== "string" ||
         !["json", "jsonl", "sqlite"].includes(String(entry.kind)) || typeof entry.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(entry.sha256) ||
@@ -346,7 +361,7 @@ async function inspectBackups(operation: OperationRecord, home: string): Promise
       const providerRoot = path.join(path.resolve(home), ...provider);
       if (!path.isAbsolute(entry.originalPath) || path.resolve(entry.originalPath) !== entry.originalPath ||
         !containsPath(providerRoot, entry.originalPath) || entry.originalPath === providerRoot ||
-        !metadata.paths.includes(entry.originalPath)) throw new Error("Manifest source path is outside the allowed scope or does not match the operation.");
+        !planned.has(entry.originalPath)) throw new Error("Manifest source path is outside the allowed scope or does not match the operation.");
       if (path.dirname(entry.backupPath) !== directory || entry.backupPath === manifestPath ||
         !/^\d{3,}-[^/]+$/.test(path.basename(entry.backupPath))) throw new Error("Manifest backup path is outside the allowed scope.");
       const expected = path.join(await getCanonicalPath(home), path.relative(home, entry.backupPath));

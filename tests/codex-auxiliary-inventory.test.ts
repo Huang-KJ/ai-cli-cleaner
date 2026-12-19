@@ -1,4 +1,4 @@
-import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
+import { fixtureHomeAlias, fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -353,11 +353,12 @@ describe("Codex auxiliary metadata-only inventory", () => {
     } finally { retained.close(); }
   });
 
-  // /var 與 /private/var 的別名只存在於 macOS。
-  it.each(process.platform === "darwin" ? [[false, false], [true, false], [false, true], [true, true]] : [[false, false], [true, false]])(
+  it.each([[false, false], [true, false], [false, true], [true, true]])(
     "removes migration records for every verified selected rollout; primary=%s alias=%s", async (primary, alias) => {
     const canonicalHome = await makeHome();
-    const home = alias ? canonicalHome.replace(/^\/private(?=\/var\/)/, "") : canonicalHome;
+    const aliasFixture = alias ? await fixtureHomeAlias(canonicalHome) : undefined;
+    if (aliasFixture?.root) homes.push(aliasFixture.root);
+    const home = aliasFixture?.path ?? canonicalHome;
     if (alias) expect(home).not.toBe(canonicalHome);
     const root = path.join(home, ".codex");
     const selected = path.join(root, "sessions", "selected.jsonl");
@@ -388,7 +389,7 @@ describe("Codex auxiliary metadata-only inventory", () => {
     try {
       expect(remaining.prepare("SELECT * FROM rollout_migration_skipped_rollouts ORDER BY rollout_path").all()).toEqual([
         { rollout_path: retained }, { rollout_path: "/unknown/rollout.jsonl" }, { rollout_path: "selected" }
-      ].sort((a, b) => a.rollout_path.localeCompare(b.rollout_path)));
+      ].sort((a, b) => Buffer.compare(Buffer.from(a.rollout_path), Buffer.from(b.rollout_path))));
       expect(remaining.prepare("SELECT * FROM threads").all()).toEqual([{ id: "retained", rollout_path: retained }]);
     } finally { remaining.close(); }
     await expect(fs.stat(selected)).rejects.toMatchObject({ code: "ENOENT" });

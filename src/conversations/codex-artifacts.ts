@@ -1,11 +1,14 @@
+import { createReadStream } from "node:fs";
 import { readJsonlLines } from "./metadata-jsonl.js";
 import { createPathWalkBudget, readDirectoryBounded } from "../fs/paths.js";
 import path from "node:path";
 import { readCodexResidualIds } from "./codex-inventory.js";
-import { assertKnownCodexDatabases, getCodexMetadataPaths } from "./codex-paths.js";
-import { isRecord } from "./metadata-values.js";
-import { validateCodexRolloutPath, validateExactStoragePath } from "./owned-paths.js";
+import { assertKnownCodexDatabases, codexJsonlIndexes, getCodexMetadataPaths } from "./codex-paths.js";
+import { firstDate, firstString, isRecord, toError } from "./metadata-values.js";
+import { validateExactStoragePath, type OwnedPathValidation } from "./storage-paths.js";
 import { assertConversationId } from "./types.js";
+
+const MAX_ROLLOUT_HEADER_BYTES = 64 * 1024;
 
 export function isCodexRolloutName(name: string): boolean {
   return name.toLowerCase().endsWith(".jsonl");
@@ -59,7 +62,7 @@ export async function readCodexArtifactIds(
   const residual = await readCodexResidualIds(home, paths, { includeMemories: true });
   if (residual.disabledReason) throw new Error(residual.warnings.join("\n"));
   const ids = new Set([...selectedIds, ...residual.ids]);
-  for (const [file, kind] of [[paths.sessionIndex, "index"], [paths.historyFile, "history"]] as const) {
+  for (const [file, kind] of codexJsonlIndexes(paths)) {
     if (!file) continue;
     const checked = await validateExactStoragePath(file, root, [path.basename(file)], "file");
     if (checked.status === "missing") continue;
@@ -93,4 +96,94 @@ export async function readCodexArtifactIds(
   await walk(["sessions"]);
   await walk(["archived_sessions"]);
   return ids;
+}
+
+interface CodexRolloutHeader {
+  id?: string;
+  workspace?: string;
+  updatedAt?: string;
+}
+
+export type CodexRolloutValidation =
+  | { status: "valid"; path: string; header: CodexRolloutHeader }
+  | { status: "missing" }
+  | { status: "invalid"; reason: string };
+
+async function readCodexRolloutHeader(file: string): Promise<CodexRolloutHeader> {
+  const stream = createReadStream(file, {
+    encoding: "utf8",
+    highWaterMark: 16 * 1024
+  });
+  let line = "";
+  let bytes = 0;
+  try {
+    for await (const chunk of stream) {
+      const text = String(chunk);
+      const end = text.indexOf("\n");
+      const part = end < 0 ? text : text.slice(0, end);
+      bytes += Buffer.byteLength(part, "utf8");
+      if (bytes > MAX_ROLLOUT_HEADER_BYTES) {
+        throw new Error(`The first rollout line exceeds the 64 KiB (${MAX_ROLLOUT_HEADER_BYTES} bytes) limit.`);
+      }
+      line += part;
+      if (end >= 0) break;
+    }
+  } finally {
+    stream.destroy();
+  }
+  if (!line.trim()) return {};
+
+  const value: unknown = JSON.parse(line.replace(/\r$/, ""));
+  if (!isRecord(value)) return {};
+  const payload = isRecord(value.payload) ? value.payload : value;
+  return {
+    id: firstString(payload, ["id", "session_id", "thread_id"]),
+    workspace: firstString(payload, ["cwd", "workspace"]),
+    updatedAt: firstDate(payload, ["timestamp", "updated_at", "created_at"]) ??
+      firstDate(value, ["timestamp"])
+  };
+}
+
+export async function validateCodexRolloutPath(
+  file: string,
+  home: string,
+  expectedId?: string
+): Promise<CodexRolloutValidation> {
+  const ownership = await inspectCodexRolloutStoragePath(file, home);
+  if (ownership.status !== "valid") return ownership;
+
+  let header: CodexRolloutHeader;
+  try {
+    header = await readCodexRolloutHeader(ownership.path);
+  } catch (error) {
+    return { status: "invalid", reason: `Cannot validate the first rollout line: ${toError(error).message}` };
+  }
+  if (!header.id) return { status: "invalid", reason: "The first rollout line is missing a complete conversation ID." };
+  try {
+    assertConversationId(header.id);
+  } catch (error) {
+    return { status: "invalid", reason: toError(error).message };
+  }
+  if (expectedId !== undefined && header.id !== expectedId) {
+    return { status: "invalid", reason: `First rollout line ID does not match the conversation ID (${header.id}).` };
+  }
+  return { status: "valid", path: ownership.path, header };
+}
+
+async function inspectCodexRolloutStoragePath(
+  candidate: string,
+  home: string,
+): Promise<OwnedPathValidation> {
+  if (!path.isAbsolute(candidate)) {
+    return { status: "invalid", reason: `Rollout path must be absolute: ${candidate}` };
+  }
+  const storage = ["sessions", "archived_sessions"].find((name) => {
+    const root = path.join(home, ".codex", name);
+    const relative = path.relative(path.resolve(root), path.resolve(candidate));
+    return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative) && isCodexRolloutName(relative);
+  });
+  if (!storage) return { status: "invalid", reason: `Rollout path is outside .codex/sessions or archived_sessions: ${candidate}` };
+  const relative = path.relative(path.resolve(path.join(home, ".codex", storage)), path.resolve(candidate));
+  return validateExactStoragePath(candidate, path.join(home, ".codex"), [storage, ...relative.split(path.sep)], "file");
 }

@@ -31,6 +31,10 @@ When contributing through GitHub, create a focused branch from `main` in a check
 
 Keep changes focused on a concrete problem and preserve ownership, path, index, process, and recovery checks. Destructive tests must use synthetic fixtures and the isolated fixture sink. Never derive fixtures from private conversations or personal databases. Keep private test reports and unredacted logs out of Git.
 
+For Codex layout changes, update the file definitions in `src/conversations/codex-paths.ts`. Discovery, file enumeration, and temporary copy mapping share that list. Review memory opt-in, bulk rewrite targets, and database schemas separately. Keep physical path checks in `storage-paths.ts` independent of provider inventory and ownership decisions.
+
+JSONL preflight checks each parsed row while streaming. Inspectors can collect IDs in memory. Defer any writes until validation succeeds, since a later structural error takes precedence over an earlier ID error. Keep the separate inventory checks around moves and writes.
+
 ## Test data and Trash
 
 Ordinary tests use isolated fixtures. Vitest creates a private fixture sink under the OS temporary directory and, after all test files finish, verifies its path and filesystem identity before moving only that sink to the system Trash (macOS Trash, or the FreeDesktop.org Trash on Linux) with the verified native helper. If validation or Trash cleanup fails, the test run fails and reports the path to inspect. Never use a real data root as a fixture sink.
@@ -43,11 +47,13 @@ npm run verify:trash -- --run
 
 This opt-in test creates synthetic files and exercises the native helper against the real system Trash on macOS or Linux. `--run` explicitly enables those actions; it is not a read-only check.
 
+On Linux, the open-file tests read the test process's own `/proc` entries and check a hard link before and after closing a real file descriptor. The claim tests cover successful Trash movement and recovery from a refused move. For native builds, the builder and verifier both use `linuxHelperSources` in `lib/linux-helper.cjs` to enumerate and hash Go sources. After a reproducibility check, compare both executables, the provenance file and the verifier with their originals.
+
 ## Runtime matrix
 
-The [CI configuration](.github/workflows/ci.yml) defines fifteen runtime checks covering the engines minimums and Node.js 22, 24, and 26 lines on macOS 26 and Ubuntu 24.04, plus Node.js 24 on macOS 26 Intel, Ubuntu 24.04 arm64, and Ubuntu 22.04. A separate [Linux helper workflow](.github/workflows/linux-helper.yml) runs `go vet` and `go test`, then rebuilds the helper and compares it with the committed artifacts. Both workflows run on pushes to `main` and `v*` tags, pull requests, and manual `workflow_dispatch` requests. Feature and Dependabot branches use the pull-request run without a duplicate push run.
+The [CI configuration](.github/workflows/ci.yml) defines fifteen runtime checks covering the engines minimums and Node.js 22, 24, and 26 lines on macOS 26 and Ubuntu 24.04, plus Node.js 24 on macOS 26 Intel, Ubuntu 24.04 arm64, and Ubuntu 22.04. A separate [Linux helper workflow](.github/workflows/linux-helper.yml) runs `go vet` and `go test`, then rebuilds the helper and compares it with the committed artifacts. Both workflows run on pushes to `main`, pull requests, and manual `workflow_dispatch` requests. The release workflow calls both on `v*` tags and waits for both to succeed before creating a Draft. Feature and Dependabot branches use the pull-request run without a duplicate push run.
 
-To run one configuration locally, select a supported Node.js version and npm 12.2.1, then run `npm ci` and `npm run check`. A local pass does not replace the full matrix. Verify the exact code, OS, runtime, architecture, and result for each run; a workflow definition alone is not execution evidence.
+To run one configuration locally, select a supported Node.js version and npm 12.2.3, then run `npm ci` and `npm run check`. A local pass does not replace the full matrix. Verify the exact code, OS, runtime, architecture, and result for each run; a workflow definition alone is not execution evidence.
 
 ## Real upstream CLI validation
 

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { scopeCodexMetadata, type CodexMetadataPaths, type CodexMemoryOptions } from "./codex-paths.js";
 import { toError } from "./metadata-values.js";
-import { validateExactStoragePath } from "./owned-paths.js";
+import { validateExactStoragePath } from "./storage-paths.js";
 import { columnNames, quoteIdentifier as quote, tableNames } from "./sqlite.js";
 import { assertConversationId, PreflightChangeError } from "./types.js";
 import { withPrivateReadDatabase } from "./metadata-safety.js";

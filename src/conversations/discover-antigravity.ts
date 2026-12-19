@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { readMetadataText } from "./metadata-json.js";
 import { consumePathWalkBudget, createPathWalkBudget, getPathSize, PathResourceLimitError, readDirectoryBounded,
   type PathWalkBudget } from "../fs/paths.js";
 import { getProviderName } from "../cleaners/manifests.js";
@@ -274,7 +275,7 @@ async function mergeRecentConversations(
   ids: Map<string, ConversationMetadata>, file: string, warnings: string[]
 ): Promise<string | undefined> {
   try {
-    const value: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+    const value: unknown = JSON.parse(await readMetadataText(file));
     if (!isRecord(value)) throw new Error(`Unrecognized recent-conversation cache: ${file}`);
     for (const id of Object.values(value)) {
       if (typeof id === "string" && UUID_PATTERN.test(id) && !ids.has(id)) ids.set(id, {});

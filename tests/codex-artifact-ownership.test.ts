@@ -1,4 +1,4 @@
-import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
+import { fixtureHomeAlias, fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -286,16 +286,15 @@ describe("Codex artifact ownership", () => {
     await expect(fs.readFile(item.paths.sessionIndex, "utf8")).resolves.toContain('"id":"alpha"');
   });
 
-  // /var -> /private/var 別名只存在於 macOS。
-  it.skipIf(process.platform !== "darwin")("keeps the final ownership check correct through the /var home alias", async () => {
+  it("keeps the final ownership check correct through a home path alias", async () => {
     const item = await makeHome(["alpha"], false);
     const snapshot = path.join(item.root, "shell_snapshots", "alpha.beta");
     await fs.mkdir(path.dirname(snapshot), { recursive: true });
     await fs.writeFile(snapshot, "synthetic aliased snapshot\n");
+    const alias = await fixtureHomeAlias(item.home);
+    if (alias.root) homes.push(alias.root);
     const realHome = await fs.realpath(item.home);
-    const aliasHome = realHome.startsWith("/private/var/")
-      ? realHome.slice("/private".length)
-      : realHome;
+    const aliasHome = alias.path;
     expect(aliasHome).not.toBe(realHome);
     expect(await fs.realpath(aliasHome)).toBe(realHome);
 

@@ -10,6 +10,7 @@ import { createTemporaryDirectory, discardTemporary } from "../fs/temporary.js";
 import type { TrashFn } from "../cleaners/clean.js";
 import { PreflightChangeError, type DeletionError, type DeletionFailureDetails } from "./types.js";
 import { claimPaths, snapshotClaimIdentity } from "../fs/claims.js";
+import { metadataByteLimit } from "./metadata-json.js";
 
 type MetadataKind = "sqlite" | "json" | "jsonl";
 
@@ -116,6 +117,9 @@ export async function createMetadataInventory(
         throw new Error(`Refusing symbolic link metadata: ${file}`);
       }
       if (!stat.isFile()) throw new Error(`Metadata must be a regular file: ${file}`);
+      if (kind !== "sqlite" && stat.size > metadataByteLimit) {
+        throw new Error(`${kind.toUpperCase()} resource limit exceeded: ${file}`);
+      }
       if (kind === "sqlite" && stat.nlink !== 1) throw new Error(`Refusing hard-linked SQLite metadata: ${file}`);
       identity = {
         device: stat.dev,

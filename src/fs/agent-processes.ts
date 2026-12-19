@@ -15,6 +15,7 @@ export interface AgentProcess {
   started: string;
   command: string;
   accounting?: string;
+  translatedExecutable?: string;
 }
 
 export interface StoppedAgent {
@@ -105,7 +106,8 @@ export async function readProcProcesses(procRoot = "/proc"): Promise<AgentProces
       if (!ppid || !/^\d+$/.test(ppid) || !started || !/^\d+$/.test(started) || uid === undefined) {
         throw new Error("Cannot parse process status.");
       }
-      const command = (await fs.readFile(path.join(base, "cmdline"))).toString("utf8").replaceAll("\0", " ").trimEnd();
+      const cmdline = await fs.readFile(path.join(base, "cmdline"), "utf8");
+      const command = cmdline.replaceAll("\0", " ").trimEnd();
       let accounting = comm;
       try {
         const exe = await fs.readlink(path.join(base, "exe"));
@@ -113,7 +115,10 @@ export async function readProcProcesses(procRoot = "/proc"): Promise<AgentProces
       } catch (error) {
         if (!skippableProcError(error)) throw error;
       }
-      processes.push({ pid: Number(name), ppid: Number(ppid), uid: Number(uid), started, command: command || `[${comm}]`, accounting });
+      // Rosetta 會取代 /proc/<pid>/exe；只用原始 argv[0] 判斷是否應阻擋清理。
+      const translatedExecutable = accounting === "rosetta" ? path.basename(cmdline.split("\0", 1)[0]!) : undefined;
+      processes.push({ pid: Number(name), ppid: Number(ppid), uid: Number(uid), started, command: command || `[${comm}]`, accounting,
+        ...(translatedExecutable ? { translatedExecutable } : {}) });
     } catch (error) {
       if (skippableProcError(error)) continue;
       throw error;
@@ -248,6 +253,14 @@ export async function findRunningAgents(
 // 無法確認的程序仍讓其可能所屬的代理 fail closed；未選取的代理不受影響。
 function identifySelectedAgent(item: AgentProcess, selected: ReadonlySet<ProviderId>): ProviderId | undefined {
   try {
+    if (item.translatedExecutable) {
+      // Docker Desktop 可能在 Node 腳本前插入這組參數。轉譯後無法驗證原執行檔，禁止據此送訊號。
+      const command = nodeAccounting.test(item.translatedExecutable)
+        ? item.command.replace(/^(\S+) --no-opt -r \/proc\/\.reset /, "$1 ") : item.command;
+      const possible = identifyAgent(command, item.translatedExecutable) ?? identifyAgent(command);
+      if (possible) throw new AgentIdentityError("Cannot verify a translated agent executable. Close it manually before cleanup.", [possible]);
+      return undefined;
+    }
     const providerId = identifyAgent(item.command, item.accounting);
     return providerId && selected.has(providerId) ? providerId : undefined;
   } catch (error) {

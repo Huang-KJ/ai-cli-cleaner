@@ -9,10 +9,10 @@ import (
 
 const (
 	atSymlinkNoFollow = 0x100
-	atRemoveDir       = 0x200
-	renameNoReplace   = 0x1
-	oPath             = 0x200000 // O_PATH；標準 syscall 在 amd64 未定義，amd64 與 arm64 數值相同
-	dirFlags          = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+
+	renameNoReplace = 0x1
+	oPath           = 0x200000 // O_PATH；標準 syscall 在 amd64 未定義，amd64 與 arm64 數值相同
+	dirFlags        = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 )
 
 func errnoOf(e syscall.Errno) error {
@@ -42,20 +42,6 @@ func renameat2(oldDir int, oldName string, newDir int, newName string, flags uin
 		return err
 	}
 	_, _, e := syscall.Syscall6(sysRenameat2, uintptr(oldDir), uintptr(unsafe.Pointer(p0)), uintptr(newDir), uintptr(unsafe.Pointer(p1)), uintptr(flags), 0)
-	return errnoOf(e)
-}
-
-// flags 為 0：不跟隨符號連結
-func linkat(oldDir int, oldName string, newDir int, newName string) error {
-	p0, err := syscall.BytePtrFromString(oldName)
-	if err != nil {
-		return err
-	}
-	p1, err := syscall.BytePtrFromString(newName)
-	if err != nil {
-		return err
-	}
-	_, _, e := syscall.Syscall6(syscall.SYS_LINKAT, uintptr(oldDir), uintptr(unsafe.Pointer(p0)), uintptr(newDir), uintptr(unsafe.Pointer(p1)), 0, 0)
 	return errnoOf(e)
 }
 

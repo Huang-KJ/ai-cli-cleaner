@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 import { inspectOperation, listOperations, withOperation, wrapOperationTrash } from "../src/recovery/operations.js";
+import { writePrivateSnapshot } from "../src/recovery/storage.js";
 import { createMetadataPlan } from "../src/conversations/metadata-plan.js";
 import { atomicRewrite, createMetadataInventory } from "../src/conversations/metadata-safety.js";
 
@@ -59,6 +60,56 @@ describe("durable operation journal", () => {
     expect(inspected.operation.uncertainPaths).toEqual([]);
     expect((await fs.stat(path.join(home, ".ai-cli-cleaner", "operations"))).mode & 0o777).toBe(0o700);
     expect((await fs.stat(path.join(home, ".ai-cli-cleaner", "operations", summary!.id, "operation.json"))).mode & 0o777).toBe(0o600);
+  });
+
+  it("keeps existing journals listable after the first staged snapshot sync fails", async () => {
+    const home = await fixture();
+    await withOperation(operation(home), async () => undefined);
+    const before = await listOperations(home);
+    const open = fs.open.bind(fs);
+    let injected = false;
+    const spy = vi.spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+      const handle = await open(file, flags, mode);
+      if (!injected && String(file).includes("/.operation-") && String(file).endsWith(".tmp")) {
+        injected = true;
+        vi.spyOn(handle, "sync").mockRejectedValueOnce(new Error("initial snapshot sync failed"));
+      }
+      return handle;
+    });
+    let executed = false;
+    try {
+      await expect(withOperation(operation(home), async () => { executed = true; }))
+        .rejects.toThrow(/operation journal could not be saved safely/i);
+      expect(injected).toBe(true);
+      expect(executed).toBe(false);
+      expect(await fs.readdir(path.join(home, ".ai-cli-cleaner", "operations")))
+        .toEqual(before.map((entry) => entry.id));
+      const state = path.join(home, ".ai-cli-cleaner");
+      const stages = (await fs.readdir(state)).filter((name) => name.startsWith(".operation-"));
+      expect(stages).toHaveLength(1);
+      const stagedFiles = await fs.readdir(path.join(state, stages[0]!));
+      expect(stagedFiles).toHaveLength(1);
+      expect(stagedFiles[0]).toMatch(/^[0-9a-f-]+\.tmp$/);
+      expect(await listOperations(home)).toEqual(before);
+    } finally { spy.mockRestore(); }
+  });
+
+  it("refuses an oversized snapshot without replacing the readable journal", async () => {
+    const home = await fixture();
+    await withOperation(operation(home), async () => undefined);
+    const [summary] = await listOperations(home);
+    const directory = path.join(home, ".ai-cli-cleaner", "operations", summary!.id);
+    const file = path.join(directory, "operation.json");
+    const before = await fs.readFile(file);
+    const open = vi.spyOn(fs, "open");
+    try {
+      await expect(writePrivateSnapshot(home, file, { content: "x".repeat(32 * 1024 * 1024) }))
+        .rejects.toThrow("Recovery record exceeds the size limit.");
+      expect(open).not.toHaveBeenCalled();
+      expect(await fs.readFile(file)).toEqual(before);
+      expect(await fs.readdir(directory)).toEqual(["operation.json"]);
+      expect((await listOperations(home))[0]).toEqual(summary);
+    } finally { open.mockRestore(); }
   });
 
   it("keeps a partial helper failure uncertain even if the caller catches it", async () => {
@@ -232,6 +283,21 @@ describe("durable operation journal", () => {
     await fs.writeFile(operationFile, JSON.stringify(record));
     await expect(inspectOperation(summary!.id, home)).rejects.toThrow(/Manifest backup path is outside the allowed scope/);
     expect(await fs.readFile(manifest.files[0].backupPath, "utf8")).toBe("secret");
+  });
+
+  it("rejects damaged UTF-8 in an existing journal instead of substituting path bytes", async () => {
+    const home = await fixture();
+    await withOperation(operation(home), async () => undefined);
+    const [summary] = await listOperations(home);
+    const file = path.join(home, ".ai-cli-cleaner", "operations", summary!.id, "operation.json");
+    const bytes = await fs.readFile(file);
+    const offset = bytes.indexOf("ended");
+    expect(offset).toBeGreaterThan(0);
+    bytes[offset] = 0xff;
+    await fs.writeFile(file, bytes);
+    await expect(inspectOperation(summary!.id, home)).rejects.toThrow(/invalid UTF-8/i);
+    await expect(listOperations(home)).rejects.toThrow(/invalid UTF-8/i);
+    expect(await fs.readFile(file)).toEqual(bytes);
   });
 
   it("refuses symlinks, world-readable files and escaping manifest paths", async () => {

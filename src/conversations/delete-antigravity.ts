@@ -1,6 +1,6 @@
-import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { assertJsonRewritable, readMetadataText } from "./metadata-json.js";
 import { DatabaseSync } from "node:sqlite";
 import { cleanEntries, validateEntries } from "../cleaners/clean.js";
 import { pathExists } from "../fs/paths.js";
@@ -171,7 +171,7 @@ async function assertAntigravityMetadataDeletionComplete(conversation: Conversat
     }
   }
   if (metadata.lastConversationsFile && await pathExists(metadata.lastConversationsFile)) {
-    const value: unknown = JSON.parse(await fs.readFile(metadata.lastConversationsFile, "utf8"));
+    const value: unknown = JSON.parse(await readMetadataText(metadata.lastConversationsFile));
     if (!isRecord(value)) throw new Error("Cannot validate the Antigravity recent-conversation cache format.");
     if (Object.values(value).includes(conversation.id)) throw new Error("The selected Antigravity conversation remains in the recent-conversation cache index.");
   }
@@ -248,14 +248,9 @@ async function validateAntigravityMetadata(conversation: ConversationRecord): Pr
       database.close();
     }
   }
-  if (metadata.historyFile && await pathExists(metadata.historyFile)) {
-    await validateJsonl(metadata.historyFile, "Antigravity");
-    for await (const { line } of readJsonlLines(metadata.historyFile)) {
-      if (line.trim()) antigravityHistoryId(JSON.parse(line));
-    }
-  }
+  await validateJsonl(metadata.historyFile, "Antigravity", antigravityHistoryId);
   if (metadata.lastConversationsFile && await pathExists(metadata.lastConversationsFile)) {
-    const value: unknown = JSON.parse(await fs.readFile(metadata.lastConversationsFile, "utf8"));
+    const value: unknown = JSON.parse(await readMetadataText(metadata.lastConversationsFile));
     if (!isRecord(value)) throw new Error(`Unrecognized recent-conversation cache: ${metadata.lastConversationsFile}`);
   }
 }
@@ -319,11 +314,13 @@ async function removeLastConversationReferences(
   markChanged?: () => void
 ): Promise<void> {
   if (!(await pathExists(file))) return;
-  const value: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+  const text = await readMetadataText(file);
+  const value: unknown = JSON.parse(text);
   if (!isRecord(value)) throw new Error(`Unrecognized recent-conversation cache: ${file}`);
   const entries = Object.entries(value);
   const kept = entries.filter(([, conversationId]) => conversationId !== id);
   if (kept.length === entries.length) return;
+  assertJsonRewritable(text, "Antigravity recent-conversation cache", file);
   await atomicRewrite(file, JSON.stringify(Object.fromEntries(kept), null, 2) + "\n", inventory);
   markChanged?.();
 }

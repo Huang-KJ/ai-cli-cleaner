@@ -271,6 +271,30 @@ describe("Antigravity conversation cleanup", () => {
       .toEqual({ "/tmp/other": otherId, unknown: { keep: true } });
   });
 
+  it.each([
+    ["duplicate keys", '{"x":1,"\\u0078":2}'],
+    ["numbers", "9007199254740993"]
+  ])("refuses a lossy recent cache rewrite with %s before moving conversations", async (reason, value) => {
+    const home = await makeHome();
+    const cli = path.join(home, ".gemini", "antigravity-cli");
+    const cache = path.join(cli, "cache", "last_conversations.json");
+    const directory = path.join(cli, "brain", selectedId);
+    await mkdir(directory, { recursive: true });
+    await mkdir(path.dirname(cache), { recursive: true });
+    const original = `{"selected":"${selectedId}","unknown":${value}}`;
+    await writeFile(cache, original);
+    const discovery = await discoverAntigravityConversations(home);
+    const selected = discovery.conversations.find((item) => item.id === selectedId)!;
+    const trash = vi.fn(async () => {});
+    const result = await deleteConversations([selected], {
+      home, checkOpenPaths: async () => ({ supported: true, openPaths: [] }), trash
+    });
+    expect(result.failures[0]?.error.message).toContain(reason);
+    expect(trash).not.toHaveBeenCalled();
+    expect(await readFile(cache, "utf8")).toBe(original);
+    expect((await fs.stat(directory)).isDirectory()).toBe(true);
+  });
+
   it("discovers and deletes cache-only IDs while preserving unrelated cache values", async () => {
     const home = await makeHome();
     const cache = path.join(home, ".gemini", "antigravity-cli", "cache", "last_conversations.json");

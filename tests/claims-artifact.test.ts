@@ -11,6 +11,29 @@ const { verifyClaimArtifact, claimCommand } = createRequire(import.meta.url)("..
 };
 
 describe("native claim provenance", () => {
+  it("verifies both Linux architectures and distinguishes production inputs from tests", async () => {
+    const { verifyLinuxHelper } = createRequire(import.meta.url)("../lib/linux-helper.cjs");
+    const root = await fixtureTemp(path.join(tmpdir(), "cleaner-linux-artifact-"));
+    try {
+      await cp(new URL("../native/linux-helper", import.meta.url), path.join(root, "native/linux-helper"), { recursive: true });
+      await mkdir(path.join(root, "vendor"));
+      for (const name of ["linux-helper-provenance.json", "linux-helper-arm64", "linux-helper-x64"]) {
+        await cp(new URL(`../vendor/${name}`, import.meta.url), path.join(root, "vendor", name));
+      }
+      const sources = path.join(root, "native/linux-helper");
+      await writeFile(path.join(sources, "extra_test.go"), "package main\n");
+      for (const arch of ["arm64", "x64"]) {
+        expect(verifyLinuxHelper(root, arch)).toBe(path.join(root, "vendor", `linux-helper-${arch}`));
+      }
+      await writeFile(path.join(sources, "main.go"), "package main\n");
+      expect(() => verifyLinuxHelper(root, "x64")).toThrow(/source differs/);
+      await writeFile(path.join(sources, "extra.go"), "package main\n");
+      expect(() => verifyLinuxHelper(root, "arm64")).toThrow(/source files differ/);
+      await writeFile(path.join(sources, "extra.s"), "unexpected");
+      expect(() => verifyLinuxHelper(root, "x64")).toThrow(/Unexpected file/);
+    } finally { await fixtureTrash(root, { recursive: true }); }
+  });
+
   it("verifies the pinned source and universal executable without running either", () => {
     expect(verifyClaimArtifact()).toMatch(/vendor\/macos-claims$/);
   });

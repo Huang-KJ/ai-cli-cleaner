@@ -6,7 +6,7 @@ import {
 } from "./metadata-safety.js";
 import { columnNames, protectSqliteRows, tableNames, withSqliteTransaction } from "./sqlite.js";
 import { createMetadataPlan, type ProviderDeletionPlan } from "./metadata-plan.js";
-import { validateExactStoragePath } from "./owned-paths.js";
+import { validateExactStoragePath } from "./storage-paths.js";
 import { assertConversationId, type ConversationRecord } from "./types.js";
 
 export const knownOpenCodeTables: ReadonlySet<string> = new Set(["session", "message", "part", "todo", "session_share", "project", "permission",

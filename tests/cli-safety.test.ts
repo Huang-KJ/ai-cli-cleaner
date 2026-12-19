@@ -357,6 +357,25 @@ describe("selected-conversation agent shutdown", () => {
     expect(confirmationMessage).toContain("ChatGPT/Codex desktop app");
   });
 
+  it("labels previews and keeps discovery order while excluding disabled and unknown keys", async () => {
+    const test = fixture();
+    const first = { ...test.conversation, updatedAt: "2026-12-14T17:30:00Z" };
+    const disabled = { ...first, key: "codex:blocked", id: "blocked", disabledReason: "Unavailable" };
+    const last = { ...first, key: "codex:last", id: "last", updatedAt: "invalid" };
+    test.dependencies.discoverConversations = async () => ({ conversations: [first, disabled, last], warnings: [] });
+    test.dependencies.checkbox = async ({ choices, message }) => {
+      expect(message).toContain("to preview");
+      expect(choices[0]?.name).toContain("2026/12/15 01:30");
+      expect(choices[2]?.name).toContain("time unknown");
+      return [last.key, first.key, "missing", disabled.key, last.key];
+    };
+    const preview = vi.fn(async (items: ConversationRecord[]) => ({ deleted: [], previewed: items, failures: [] }));
+    test.dependencies.deleteConversations = preview;
+    expect(await command(["conversations", "-t", "codex", "--dry-run", "--timezone", "Asia/Taipei"], test.dependencies)).toBe(0);
+    expect(preview).toHaveBeenCalledExactlyOnceWith([first, last], { dryRun: true, includeMemories: false });
+    expect(test.dependencies.confirm).not.toHaveBeenCalled();
+  });
+
   it("does not stop agents in dry-run mode", async () => {
     const test = fixture();
     test.dependencies.discoverConversations = vi.fn(async () => ({ conversations: [test.conversation], warnings: [] }));

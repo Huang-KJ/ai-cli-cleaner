@@ -96,7 +96,7 @@ describe("release packaging validation", () => {
     const marker = join(scratch, "build-started");
     const binary = join(scratch, "npm");
     try {
-      writeFileSync(binary, `#!/usr/bin/env node\nconst fs = require("node:fs");\nif (process.argv[2] === "audit") {\n  console.log(JSON.stringify({ vulnerabilities: { unexpected: { severity: "moderate", via: [{ severity: "high", url: "https://github.com/advisories/GHSA-unapproved" }] } } }));\n  process.exitCode = 1;\n} else { fs.writeFileSync(${JSON.stringify(marker)}, "started"); process.exitCode = 42; }\n`);
+      writeFileSync(binary, `#!/usr/bin/env node\nconst fs = process.getBuiltinModule("node:fs");\nif (process.argv[2] === "audit") {\n  console.log(JSON.stringify({ vulnerabilities: { unexpected: { severity: "moderate", via: [{ severity: "high", url: "https://github.com/advisories/GHSA-unapproved" }] } } }));\n  process.exitCode = 1;\n} else { fs.writeFileSync(${JSON.stringify(marker)}, "started"); process.exitCode = 42; }\n`);
       chmodSync(binary, 0o700);
       const result = spawnSync(process.execPath, ["scripts/package-release.mjs"], {
         cwd: root, encoding: "utf8", timeout: 25_000,

@@ -99,7 +99,11 @@ A dry run does not delete original data or stop agents. SQLite inspection uses p
 
 Conversation selection and confirmation require an interactive terminal on standard input and standard error. Prompts and errors go to standard error; results go to standard output. For scripts, preview with `clean --dry-run`, then use `clean --yes` only when skipping confirmation is intentional. Piping `y` into an interactive command is refused before discovery or mutation.
 
-Exit codes are `0` for success or deliberate No/Escape cancellation, `1` for errors or incomplete operations, and `130` for Ctrl-C during an interactive prompt.
+In the conversation picker, press Space to toggle one row, `a` to select or clear all available rows, or `i` to invert the selection. Press Enter to submit the selection. Only an explicit `y` at the separate deletion prompt confirms it. Enter at that prompt cancels.
+
+If a selected conversation fails validation during a dry run, the preview reports separate counts for successful and failed checks. Review the errors on standard error before trying again.
+
+Exit codes are `0` for success or deliberate No/Escape cancellation, `1` for errors or incomplete operations, and `130` for an interrupted interactive prompt (Ctrl-C or terminal EOF).
 
 ## Documentation and community
 

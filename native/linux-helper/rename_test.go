@@ -66,68 +66,28 @@ func checkDirRename(t *testing.T, move renameFunc) {
 
 func TestRenameExclusiveFile(t *testing.T) { checkFileRename(t, renameExclusive) }
 func TestRenameExclusiveDir(t *testing.T)  { checkDirRename(t, renameExclusive) }
-func TestRenameLinkFallback(t *testing.T)  { checkFileRename(t, renameLinkFallback) }
-func TestRenameDirFallback(t *testing.T)   { checkDirRename(t, renameDirFallback) }
 
-func TestRenameDirFallbackCleansPlaceholder(t *testing.T) {
+func TestRenameRequiresAtomicMove(t *testing.T) {
+	original := atomicRename
+	t.Cleanup(func() { atomicRename = original })
 	dir := t.TempDir()
 	fd := openTestDir(t, dir)
-	// 來源不存在：佔位目錄建立後 rename 失敗，須清除佔位
-	if err := renameDirFallback(fd, "missing", fd, "dst"); err != syscall.ENOENT {
-		t.Fatalf("expected ENOENT, got %v", err)
+	must(t, os.WriteFile(dir+"/src", []byte("original"), 0600))
+	must(t, os.Mkdir(dir+"/folder", 0700))
+	for _, cause := range []syscall.Errno{syscall.EINVAL, syscall.ENOSYS, syscall.EOPNOTSUPP} {
+		atomicRename = func(from int, src string, to int, dst string, flags uint) error {
+			if flags != renameNoReplace {
+				t.Fatalf("expected RENAME_NOREPLACE, got %d", flags)
+			}
+			return cause
+		}
+		for _, src := range []string{"src", "folder"} {
+			if err := renameExclusive(fd, src, fd, "dst"); err != cause {
+				t.Fatalf("%s: expected %v, got %v", src, cause, err)
+			}
+			if exists(dir+"/dst") || !exists(dir+"/folder") || readText(t, dir+"/src") != "original" {
+				t.Fatal("unsupported rename changed source or destination")
+			}
+		}
 	}
-	if exists(dir + "/dst") {
-		t.Fatal("placeholder directory was left behind")
-	}
-}
-
-func TestRenameLinkFallbackUnlinkFailure(t *testing.T) {
-	base := t.TempDir()
-	srcDir, dstDir := base+"/src", base+"/dst"
-	must(t, os.Mkdir(srcDir, 0755))
-	must(t, os.Mkdir(dstDir, 0755))
-	must(t, os.WriteFile(srcDir+"/f", []byte("f"), 0644))
-	// 來源目錄不可寫：linkat 成功、unlinkat 失敗
-	must(t, os.Chmod(srcDir, 0555))
-	t.Cleanup(func() { os.Chmod(srcDir, 0755) })
-	sfd, dfd := openTestDir(t, srcDir), openTestDir(t, dstDir)
-	if err := renameLinkFallback(sfd, "f", dfd, "g"); err != syscall.EACCES {
-		t.Fatalf("expected EACCES, got %v", err)
-	}
-	if readText(t, srcDir+"/f") != "f" || exists(dstDir+"/g") {
-		t.Fatal("same-object destination link was not removed")
-	}
-}
-
-func TestRemoveIfSameKeepsReplacement(t *testing.T) {
-	dir := t.TempDir()
-	fd := openTestDir(t, dir)
-	must(t, os.WriteFile(dir+"/src", []byte("src"), 0644))
-	must(t, os.WriteFile(dir+"/other", []byte("other"), 0644))
-	removeIfSame(fd, "src", fd, "other")
-	if readText(t, dir+"/other") != "other" {
-		t.Fatal("replaced destination was removed")
-	}
-	must(t, os.Link(dir+"/src", dir+"/same"))
-	removeIfSame(fd, "src", fd, "same")
-	if exists(dir+"/same") || readText(t, dir+"/src") != "src" {
-		t.Fatal("same-object destination not removed")
-	}
-	// 來源已不存在時保留目的地
-	must(t, os.Link(dir+"/src", dir+"/only"))
-	must(t, os.Remove(dir+"/src"))
-	removeIfSame(fd, "src", fd, "only")
-	if readText(t, dir+"/only") != "src" {
-		t.Fatal("sole remaining link was removed")
-	}
-}
-
-// 以 seccomp 讓 renameat2 回 ENOSYS 時執行；否則略過
-func TestRenameWithoutRenameat2(t *testing.T) {
-	fd := openTestDir(t, t.TempDir())
-	if err := renameat2(fd, "probe-a", fd, "probe-b", renameNoReplace); err != syscall.ENOSYS {
-		t.Skipf("renameat2 available (%v)", err)
-	}
-	checkFileRename(t, renameExclusive)
-	checkDirRename(t, renameExclusive)
 }

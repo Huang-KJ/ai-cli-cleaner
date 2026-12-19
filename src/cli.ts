@@ -190,7 +190,7 @@ export async function runCli(
     .option("--force-stop", "Stop selected agents before deletion; may close their desktop apps.", false)
     .action(async (options: { target?: string; dryRun: boolean; includeMemories: boolean; forceStop: boolean; timezone?: string }) => {
       await assertPlatform();
-      const timezone = validateTimezone(options.timezone);
+      const formatter = dateFormatter(options.timezone);
       const targets = parseTargets(options.target);
       if (targets && targets.length !== 1) throw new Error("Conversation selection requires exactly one agent in --target.");
       const fixedTarget = targets?.[0];
@@ -213,9 +213,9 @@ export async function runCli(
           continue;
         }
         const selectedKeys = await dependencies.checkbox({
-          message: `Select ${providerName(target)} conversations to delete`,
+          message: `Select ${providerName(target)} conversations to ${options.dryRun ? "preview" : "delete"}`,
           choices: discovery.conversations.map((conversation) => ({
-            name: formatConversationChoice(conversation, timezone),
+            name: formatConversationChoice(conversation, formatter),
             value: conversation.key,
             description: `ID: ${displayText(conversation.id)}${conversation.workspace ? ` | Workspace: ${displayText(conversation.workspace)}` : ""}`,
             disabled: conversation.disabledReason ? displayText(conversation.disabledReason) : undefined
@@ -223,8 +223,9 @@ export async function runCli(
           pageSize: 18
         });
         if (selectedKeys === undefined) continue;
+        const keys = new Set(selectedKeys);
         const selected = discovery.conversations.filter((conversation) =>
-          !conversation.disabledReason && selectedKeys.includes(conversation.key)
+          !conversation.disabledReason && keys.has(conversation.key)
         );
         if (selected.length === 0) {
           dependencies.log("No conversations selected.");
@@ -295,12 +296,12 @@ export async function runCli(
     .option("--json", "Print JSON.", false)
     .option("--timezone <zone>", "IANA time zone for timestamps; defaults to the system time zone.")
     .action(async (options: { json: boolean; timezone?: string }) => {
-      const timezone = validateTimezone(options.timezone);
+      const formatter = dateFormatter(options.timezone);
       const records = await dependencies.listRecovery();
       if (options.json) dependencies.log(displayJson(records));
       else if (!records.length) dependencies.log("No cleanup operations recorded.");
       else for (const record of records) {
-        dependencies.log(`${formatDate(record.startedAt, timezone)}  ${displayText(record.id)}  ${displayText(record.kind)}  ${record.target.map(displayText).join(", ")}  ${displayText(record.status)}`);
+        dependencies.log(`${formatDate(record.startedAt, formatter)}  ${displayText(record.id)}  ${displayText(record.kind)}  ${record.target.map(displayText).join(", ")}  ${displayText(record.status)}`);
       }
     });
   recovery.command("inspect <id>")
@@ -340,8 +341,8 @@ function stopImpact(targets: ProviderId[]): string {
   return ` Interrupts current work${desktopApp}.`;
 }
 
-function formatConversationChoice(conversation: ConversationRecord, timezone: string): string {
-  const date = formatDate(conversation.updatedAt, timezone);
+function formatConversationChoice(conversation: ConversationRecord, formatter: Intl.DateTimeFormat): string {
+  const date = formatDate(conversation.updatedAt, formatter);
   const size = conversation.sizeKnown === false ? "size unknown" : formatBytes(conversation.sizeBytes);
   return `${date}  ${displayText(conversation.title)}  (${size})`;
 }
@@ -352,9 +353,15 @@ function writeConversationResult(
   log: (message: string) => void,
   error: (message: string) => void
 ): void {
-  log(dryRun
-    ? `Preview complete: ${result.previewed.length} conversations selected. No original data was deleted.`
-    : `Deleted: ${result.deleted.length}; failed: ${result.failures.length}.`);
+  if (dryRun) {
+    const count = result.previewed.length;
+    const summary = result.failures.length
+      ? `Preview incomplete: ${count} checked, ${result.failures.length} failed.`
+      : `Preview complete: ${count} conversation${count === 1 ? "" : "s"} selected.`;
+    log(`${summary} No original data was deleted.`);
+  } else {
+    log(`Deleted: ${result.deleted.length}; failed: ${result.failures.length}.`);
+  }
   for (const failure of result.failures) {
     error(`- [${displayText(failure.conversation.providerName)}] ${displayText(failure.conversation.title)}: ${displayText(failure.error.message)}`);
     if (failure.deletedPaths?.length) error(`  Moved to Trash: ${failure.deletedPaths.map(displayText).join(", ")}`);
@@ -363,13 +370,14 @@ function writeConversationResult(
   }
 }
 
-function validateTimezone(value?: string): string {
-  const timezone = value ?? new Intl.DateTimeFormat().resolvedOptions().timeZone;
+function dateFormatter(timezone?: string): Intl.DateTimeFormat {
   try {
-    new Intl.DateTimeFormat("en", { timeZone: timezone }).format(new Date(0));
-    return timezone;
+    return new Intl.DateTimeFormat("sv-SE", {
+      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+    });
   } catch {
-    throw new Error(`Invalid time zone "${displayText(timezone)}". Use an IANA time zone, such as UTC or America/New_York.`);
+    throw new Error(`Invalid time zone "${displayText(timezone ?? "system default")}". Use an IANA time zone, such as UTC or America/New_York.`);
   }
 }
 
@@ -391,12 +399,9 @@ function cleanScope(targets: ProviderId[], includeMemories: boolean): string {
   return targets.map((target) => scopes[target]).join("; ");
 }
 
-function formatDate(input: string | undefined, timezone: string): string {
+function formatDate(input: string | undefined, formatter: Intl.DateTimeFormat): string {
   const value = input ? new Date(input) : undefined;
   return value && !Number.isNaN(value.valueOf())
-    ? new Intl.DateTimeFormat("sv-SE", {
-      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", hourCycle: "h23"
-    }).format(value).replaceAll("-", "/")
+    ? formatter.format(value).replaceAll("-", "/")
     : "time unknown";
 }

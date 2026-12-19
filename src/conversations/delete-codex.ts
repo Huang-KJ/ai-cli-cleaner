@@ -3,7 +3,7 @@ import path from "node:path";
 import { cleanEntries, validateEntries } from "../cleaners/clean.js";
 import { getCanonicalPath } from "../fs/paths.js";
 import type { ScanEntry } from "../cleaners/types.js";
-import { codexMetadataFiles, scopeCodexMetadata, type CodexMetadataPaths } from "./codex-paths.js";
+import { codexJsonlIndexes, codexMetadataFiles, scopeCodexMetadata, type CodexMetadataPaths } from "./codex-paths.js";
 import { readCodexResidualIds } from "./codex-inventory.js";
 import { readJsonlLines } from "./metadata-jsonl.js";
 import { prepareCodexThreadsMetadata } from "./codex-metadata.js";
@@ -24,7 +24,7 @@ export async function deleteCodexConversations(
 ): Promise<void> {
   const home = options.home ?? homedir();
   const entries: ScanEntry[] = [];
-  const owners = new Map<string, Set<string>>();
+  const owners = new Map<string, ConversationRecord[]>();
   const deletedPaths: string[] = [];
   let plan: Awaited<ReturnType<typeof prepareCodexThreadsMetadata>> | undefined;
   try {
@@ -42,7 +42,11 @@ export async function deleteCodexConversations(
     const validated = await validateCodexConversationsPaths(conversations, home);
     for (const conversation of conversations) {
       const scanned = await snapshotConversationPaths(conversation, validated.get(conversation)!);
-      owners.set(conversation.key, new Set(scanned.map((entry) => entry.path)));
+      for (const file of new Set(scanned.map((entry) => entry.path))) {
+        const records = owners.get(file);
+        if (records) records.push(conversation);
+        else owners.set(file, [conversation]);
+      }
       entries.push(...scanned);
     }
     await assertCodexConversationsPathsUnchanged(conversations, home);
@@ -61,8 +65,9 @@ export async function deleteCodexConversations(
       if (checked.openPaths.length) throw new Error(`Refusing to delete open files: ${checked.openPaths.join(", ")}`);
       await assertIndexesClosed();
     }
+    const ids = conversations.map((item) => item.id);
     plan = await prepareCodexThreadsMetadata(
-      home, metadata, conversations.map((item) => item.id), options.trash,
+      home, metadata, ids, options.trash,
       [...conversations.flatMap((item) => item.dataPaths), ...entries.filter((entry) => entry.exists).map((entry) => entry.path)],
       { includeMemories: options.includeMemories, preview: options.dryRun });
     if (!options.includeMemories && (originalMetadata.memoriesDatabase || originalMetadata.memoriesV2Database)) {
@@ -85,9 +90,8 @@ export async function deleteCodexConversations(
         await assertIndexesClosed();
         // 最後的占用檢查可能讓 metadata 改變；每批搬移前重讀所有 ID，僅重驗該批直接產物。
         const artifacts = files.filter((candidate) => codexDirectArtifact(candidate, canonicalHome)).flatMap((candidate) =>
-          conversations.filter((conversation) => owners.get(conversation.key)?.has(candidate))
-            .map((conversation) => ({ candidate, id: conversation.id })));
-        const checked = await validateCodexArtifactPaths(artifacts, canonicalHome, conversations.map((conversation) => conversation.id));
+          (owners.get(candidate) ?? []).map(({ id }) => ({ candidate, id })));
+        const checked = await validateCodexArtifactPaths(artifacts, canonicalHome, ids);
         const invalid = checked.find((item) => item.status !== "valid");
         if (invalid) throw new Error(invalid.status === "invalid" ? invalid.reason : "Codex artifact disappeared before movement.");
         await options.trash(files, expected);
@@ -107,8 +111,16 @@ export async function deleteCodexConversations(
     result.deleted.push(...conversations);
   } catch (error) {
     const failure = attachMetadataFailure(error, { recoveryPath: plan?.recoveryPath });
+    const movedByOwner = new Map<ConversationRecord, string[]>();
+    for (const file of deletedPaths) {
+      for (const owner of owners.get(file) ?? []) {
+        const moved = movedByOwner.get(owner);
+        if (moved) moved.push(file);
+        else movedByOwner.set(owner, [file]);
+      }
+    }
     for (const conversation of conversations) {
-      const moved = deletedPaths.filter((file) => owners.get(conversation.key)?.has(file));
+      const moved = movedByOwner.get(conversation) ?? [];
       const details = attachMetadataFailure(batch ? new Error(failure.message, { cause: failure }) : failure, {
         deletedPaths: moved, metadataChanged: failure.metadataChanged, recoveryPath: failure.recoveryPath
       });
@@ -127,7 +139,7 @@ async function assertNonMemorySelection(
   const residual = await readCodexResidualIds(home, metadata);
   if (residual.disabledReason) throw new Error(residual.warnings.join("\n"));
   const ids = new Set(residual.ids);
-  for (const [file, kind] of [[metadata.sessionIndex, "index"], [metadata.historyFile, "history"]] as const) {
+  for (const [file, kind] of codexJsonlIndexes(metadata)) {
     if (!file) continue;
     try {
       for await (const { line } of readJsonlLines(file)) {

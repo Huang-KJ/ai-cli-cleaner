@@ -138,7 +138,7 @@ describe("package and CI contract", () => {
     expect(intelNodeVersion).toMatch(/^\d+$/);
     expect(supportedNodeMajors).toContain(Number(intelNodeVersion));
     expect(workflow).toContain("permissions:\n  contents: read");
-    expect(workflow).toContain("group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}");
+    expect(workflow).toContain("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}");
     expect(workflow).toContain("cancel-in-progress: true");
     expect(workflow).toContain("timeout-minutes: 20");
     for (const action of ["actions/checkout", "actions/setup-node"]) {
@@ -175,6 +175,15 @@ describe("package and CI contract", () => {
     expect(helperPins).toHaveLength(3);
     for (const pin of helperPins) expect(pin).toMatch(/^[a-f0-9]{40}$/);
     const releaseWorkflow = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8");
+    for (const check of [workflow, helperWorkflow]) {
+      expect(check).toMatch(/^  workflow_call:$/m);
+      expect(check).not.toMatch(/^    tags:/m);
+      expect(check).not.toContain("contents: write");
+    }
+    expect(helperWorkflow).toContain("group: linux-helper-${{ github.workflow }}-");
+    expect(releaseWorkflow).toContain("  ci:\n    uses: ./.github/workflows/ci.yml");
+    expect(releaseWorkflow).toContain("  linux-helper:\n    uses: ./.github/workflows/linux-helper.yml");
+    expect(releaseWorkflow).toContain("  draft-release:\n    needs: [ci, linux-helper]");
     expect(releaseWorkflow).toContain("group: ${{ github.workflow }}-${{ github.ref }}");
     expect(releaseWorkflow).toContain("cancel-in-progress: false");
     expect(releaseWorkflow).toContain("timeout-minutes: 30");

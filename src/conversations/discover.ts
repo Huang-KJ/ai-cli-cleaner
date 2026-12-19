@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { readMetadataText } from "./metadata-json.js";
 import { getProviderName } from "../cleaners/manifests.js";
 import type { ProviderId } from "../cleaners/types.js";
 import { consumePathWalkBudget, containsPath, createPathWalkBudget, getCanonicalPath, getPathSize, pathExists, readDirectoryBounded,
@@ -508,7 +509,7 @@ async function discoverGrok(home: string, warnings: string[], walkBudget: PathWa
           );
           if (summaryCheck.status === "valid") {
             try {
-              const parsed: unknown = JSON.parse(await fs.readFile(summaryCheck.path, "utf8"));
+              const parsed: unknown = JSON.parse(await readMetadataText(summaryCheck.path));
               if (isRecord(parsed)) {
                 summary = parsed;
                 assertGrokSummaryOwnership(parsed);

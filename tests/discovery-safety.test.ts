@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { discoverConversations } from "../src/conversations/discover.js";
-import { validateAntigravityDataPath, validateOwnedConversationPaths } from "../src/conversations/owned-paths.js";
+import { antigravityDataPaths, validateAntigravityDataPath, validateOwnedConversationPaths } from "../src/conversations/owned-paths.js";
 import type { ConversationRecord } from "../src/conversations/types.js";
 
 const homes: string[] = [];
@@ -65,6 +65,21 @@ describe("conversation discovery path safety", () => {
     expect(selected.dataPaths).not.toContain(invalid);
     await expect(validateOwnedConversationPaths(selected, home)).resolves.toContain(await fs.realpath(valid));
     await expect(validateOwnedConversationPaths({ ...selected, dataPaths: [invalid] }, home)).rejects.toThrow(/outside .codex\/sessions|does not belong to the specified conversation/);
+  });
+
+  it("recognizes exactly the enumerated Antigravity layouts for a dotted ID", async () => {
+    const home = await makeHome();
+    const key = "example.db";
+    const files = antigravityDataPaths(home, key);
+    expect(new Set(files).size).toBe(100);
+    for (const file of files) {
+      expect(await validateAntigravityDataPath(file, key, home)).toEqual({ status: "missing" });
+    }
+    const root = path.join(home, ".gemini", "antigravity-ide");
+    for (const name of ["implicit/example.db.old", "brain/example.db.pb", "unknown/example.db",
+      "scratch/nested/example.db", "../other/scratch/example.db", "context_state/example.db-wal"]) {
+      expect((await validateAntigravityDataPath(path.join(root, name), key, home)).status).toBe("invalid");
+    }
   });
 
   it.each(["", ".pb"])("requires the bare Antigravity brain ID to be a directory: %s", async (suffix) => {

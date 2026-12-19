@@ -143,6 +143,17 @@ function grokRows(file: string) {
 }
 
 describe("Grok exact search identity", () => {
+  it("rejects invalid UTF-8 in the active registry without replacing any data", async () => {
+    const item = await grokFixture("TEXT PRIMARY KEY", "retained");
+    const file = path.join(item.home, ".grok", "active_sessions.json");
+    const original = Buffer.concat([Buffer.from('[{"session_id":"retained","pid":1,"opened_at":"now","cwd":"'),
+      Buffer.from([0xff]), Buffer.from('"}]')]);
+    await fs.writeFile(file, original);
+    await expect(prepareGrokDeletion(item.conversation, item.home)).rejects.toThrow(/invalid UTF-8/i);
+    expect(await fs.readFile(file)).toEqual(original);
+    expect((await fs.stat(item.conversation.dataPaths[0]!)).isDirectory()).toBe(true);
+  });
+
   it.each([
     ["TEXT COLLATE NOCASE PRIMARY KEY", "SELECTED", "selected"],
     ["TEXT COLLATE RTRIM PRIMARY KEY", "selected ", "selected"]

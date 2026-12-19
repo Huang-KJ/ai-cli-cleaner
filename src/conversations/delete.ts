@@ -22,6 +22,31 @@ import type {
   DeleteConversationOptions
 } from "./types.js";
 
+function orderedConversations(conversations: ConversationRecord[]): ConversationRecord[] {
+  const unique = [...new Map(conversations.map((item) => [item.key, item])).values()];
+  const parents = new Map(unique.filter((item) => item.providerId === "opencode" || item.providerId === "grok")
+    .map((item) => [item.key, item.parentId ? `${item.providerId}:${item.parentId}` : undefined]));
+  const depths = new Map<string, number>();
+  for (const { key } of unique) {
+    if (depths.has(key)) continue;
+    const chain = new Set<string>();
+    let parent: string | undefined = key;
+    while (parent && !depths.has(parent) && !chain.has(parent)) {
+      chain.add(parent);
+      parent = parents.get(parent);
+    }
+    // 維持原本的相異節點計數。缺少的父項也算一層，環內各項的深度相同。
+    let depth = chain.size + (parent ? depths.get(parent) ?? 0 : 0);
+    let inCycle = false;
+    for (const id of chain) {
+      if (id === parent) inCycle = true;
+      depths.set(id, depth);
+      if (!inCycle) depth--;
+    }
+  }
+  return unique.sort((a, b) => (depths.get(b.key) ?? 0) - (depths.get(a.key) ?? 0));
+}
+
 export async function deleteConversations(
   conversations: ConversationRecord[],
   options: DeleteConversationOptions
@@ -29,16 +54,8 @@ export async function deleteConversations(
   const result: ConversationDeleteResult = {
     deleted: [], previewed: [], failures: []
   };
-  const unique = [...new Map(conversations.map((item) => [item.key, item])).values()];
-  const parents = new Map(unique.filter((item) => item.providerId === "opencode" || item.providerId === "grok")
-    .map((item) => [item.key, item.parentId ? `${item.providerId}:${item.parentId}` : undefined]));
-  const depth = (item: ConversationRecord): number => {
-    const visited = new Set<string>();
-    let id: string | undefined = item.key;
-    while (id && !visited.has(id)) { visited.add(id); id = parents.get(id); }
-    return visited.size;
-  };
-  unique.sort((a, b) => depth(b) - depth(a));
+  const unique = orderedConversations(conversations);
+  const previews = new Map<string, string[]>();
   const codex = unique.filter((item) => item.providerId === "codex" && item.deleteStrategy.kind === "local");
   const batched = new Set(codex.length > 1 ? codex : []);
   if (batched.size) {
@@ -67,8 +84,11 @@ export async function deleteConversations(
         await deleteCodexConversations([conversation], options, result, false);
         continue;
       } else if (conversation.deleteStrategy.kind === "indexed") {
-        await deleteIndexedConversation(conversation, options, options.dryRun
-          ? unique.filter((item) => item.providerId === conversation.providerId).map((item) => item.id) : undefined);
+        const provider = conversation.providerId;
+        if (options.dryRun && !previews.has(provider)) {
+          previews.set(provider, unique.filter((item) => item.providerId === provider).map((item) => item.id));
+        }
+        await deleteIndexedConversation(conversation, options, previews.get(provider));
       } else {
         await deleteCopilotConversation(conversation, options);
       }

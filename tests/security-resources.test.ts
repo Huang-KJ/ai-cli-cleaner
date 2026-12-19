@@ -4,6 +4,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { rewriteJsonl, validateJsonl } from "../src/conversations/metadata-jsonl.js";
+import { readMetadataText } from "../src/conversations/metadata-json.js";
+import { createMetadataInventory } from "../src/conversations/metadata-safety.js";
 import { getPathSize, getPathSnapshot } from "../src/fs/paths.js";
 import { readOpenCodeSessions } from "../src/conversations/opencode.js";
 import { readCodexArtifactIds } from "../src/conversations/codex-artifacts.js";
@@ -43,6 +45,31 @@ async function sessionsFixture(count: number, chain: boolean): Promise<string> {
 }
 
 describe("bounded provider resources", () => {
+  it.each(["json", "jsonl"])("refuses oversized %s metadata before hashing or staging", async (extension) => {
+    const home = await homeFixture();
+    const root = path.join(home, ".codex");
+    const file = path.join(root, `index.${extension}`);
+    await fs.mkdir(root);
+    await fs.writeFile(file, "");
+    await fs.truncate(file, 64 * 1024 * 1024 + 1);
+    await expect(createMetadataInventory([file], root, home)).rejects.toThrow(/resource limit/i);
+    if (extension === "json") await expect(readMetadataText(file)).rejects.toThrow(/resource limit/i);
+  });
+
+  it("does not parse a JSON file that grows beyond its initial size", async () => {
+    const file = path.join(await homeFixture(), "settings.json");
+    await fs.writeFile(file, "{}");
+    const open = fs.open.bind(fs);
+    vi.spyOn(fs, "open").mockImplementationOnce(async (...args) => {
+      const handle = await open(...args);
+      const stat = await handle.stat();
+      await fs.appendFile(file, " ");
+      vi.spyOn(handle, "stat").mockResolvedValueOnce(stat);
+      return handle;
+    });
+    await expect(readMetadataText(file)).rejects.toThrow(/size changed/);
+  });
+
   it("refuses oversized JSONL before whole-file reads", async () => {
     const file = path.join(await homeFixture(), "history.jsonl");
     await fs.writeFile(file, "");
@@ -75,7 +102,7 @@ describe("bounded provider resources", () => {
     let reads = 0;
     const close = vi.fn(async () => {});
     vi.spyOn(fs, "open").mockResolvedValue({
-      stat: async () => ({ size: 0 }),
+      stat: async () => ({ size: 0, isFile: () => true }),
       read: async (buffer: Buffer) => {
         reads++;
         content.copy(buffer);

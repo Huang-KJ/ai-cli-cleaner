@@ -16,7 +16,25 @@ describe("selected-conversation CLI", () => {
     expect(test.dependencies.discoverConversations).toHaveBeenCalledExactlyOnceWith(["antigravity"], { includeMemories: false });
     expect(test.dependencies.deleteConversations).toHaveBeenCalledExactlyOnceWith([first], { dryRun: true, includeMemories: false });
     expect(test.dependencies.confirm).not.toHaveBeenCalled();
-    expect(test.logs.join("\n")).toContain("Preview complete: 1 conversations selected.");
+    expect(test.logs.join("\n")).toContain("Preview complete: 1 conversation selected. No original data was deleted.");
+  });
+
+  it.each([0, 1])("reports an incomplete preview with %i successful checks", async (count) => {
+    const failed = conversation("failed");
+    const previewed = count ? [conversation("ok")] : [];
+    const conversations = [...previewed, failed];
+    const test = createCliTestFixture({
+      discoverConversations: async () => ({ conversations, warnings: [] }),
+      checkbox: async () => conversations.map((item) => item.key),
+      deleteConversations: async () => ({
+        deleted: [], previewed, failures: [{ conversation: failed, error: new Error("Index changed") }]
+      })
+    });
+    expect(await runCliCommand(["conversations", "-t", "antigravity", "--dry-run"], test.dependencies)).toBe(1);
+    expect(test.logs).toContain(`Preview incomplete: ${count} checked, 1 failed. No original data was deleted.`);
+    expect(test.logs.join("\n")).not.toContain("Preview complete");
+    expect(test.errors.join("\n")).toContain("Index changed");
+    expect(test.dependencies.confirm).not.toHaveBeenCalled();
   });
 
   it("uses a fixed target once without showing an Agent menu", async () => {

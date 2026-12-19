@@ -1,17 +1,21 @@
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import { pathExists } from "../fs/paths.js";
+import { assertUniqueKeys, decodeMetadata, metadataByteLimit } from "./metadata-json.js";
 import { atomicRewrite, type MetadataInventory } from "./metadata-safety.js";
 import { isRecord } from "./metadata-values.js";
 
 // 上限保留大型本機索引的空間，同時限制每次解析與保留資料的總工作量。
-export const JSONL_LIMITS = { bytes: 64 * 1024 * 1024, lineBytes: 1024 * 1024, lines: 200_000 } as const;
+export const JSONL_LIMITS = { bytes: metadataByteLimit, lineBytes: 1024 * 1024, lines: 200_000 } as const;
 
 export async function* readJsonlLines(file: string): AsyncGenerator<{ line: string; index: number }> {
-  const handle = await fs.open(file, "r");
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    if ((await handle.stat()).size > JSONL_LIMITS.bytes) throw resourceError(file);
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error(`Metadata must be a regular file: ${file}`);
+    if (stat.size > JSONL_LIMITS.bytes) throw resourceError(file);
     const chunk = Buffer.alloc(64 * 1024);
-    let pending = Buffer.alloc(0);
+    const pending: Buffer[] = [];
+    let pendingBytes = 0;
     let bytes = 0;
     let index = 0;
     while (true) {
@@ -19,23 +23,27 @@ export async function* readJsonlLines(file: string): AsyncGenerator<{ line: stri
       if (bytesRead === 0) break;
       bytes += bytesRead;
       if (bytes > JSONL_LIMITS.bytes) throw resourceError(file);
+      const data = chunk.subarray(0, bytesRead);
       let offset = 0;
-      for (let cursor = 0; cursor < bytesRead; cursor++) {
-        if (chunk[cursor] !== 10) continue;
-        if (pending.length + cursor - offset > JSONL_LIMITS.lineBytes || ++index > JSONL_LIMITS.lines) {
+      for (let cursor = data.indexOf(10); cursor !== -1; cursor = data.indexOf(10, offset)) {
+        if (pendingBytes + cursor - offset > JSONL_LIMITS.lineBytes || ++index > JSONL_LIMITS.lines) {
           throw resourceError(file);
         }
-        const row = Buffer.concat([pending, chunk.subarray(offset, cursor)]);
-        yield { line: row.toString("utf8").replace(/\r$/, ""), index };
-        pending = Buffer.alloc(0);
+        const part = data.subarray(offset, cursor);
+        const row = pendingBytes ? Buffer.concat([...pending, part]) : part;
+        yield { line: decodeMetadata(row, file, index).replace(/\r$/, ""), index };
+        pending.length = 0;
+        pendingBytes = 0;
         offset = cursor + 1;
       }
-      if (pending.length + bytesRead - offset > JSONL_LIMITS.lineBytes) throw resourceError(file);
-      pending = Buffer.concat([pending, chunk.subarray(offset, bytesRead)]);
+      // 下一次讀取會覆寫 chunk。只複製未完的片段，整列到齊才合併。
+      pendingBytes += bytesRead - offset;
+      if (pendingBytes > JSONL_LIMITS.lineBytes) throw resourceError(file);
+      if (offset < bytesRead) pending.push(Buffer.from(data.subarray(offset)));
     }
-    if (pending.length > 0) {
+    if (pendingBytes > 0) {
       if (++index > JSONL_LIMITS.lines) throw resourceError(file);
-      yield { line: pending.toString("utf8"), index };
+      yield { line: decodeMetadata(Buffer.concat(pending), file, index), index };
     }
   } finally { await handle.close(); }
 }
@@ -57,13 +65,25 @@ async function* jsonlRows(file: string, label: string): AsyncGenerator<{
       throw new Error(`Invalid ${label} JSONL at line ${index}: ${file}`);
     }
     if (!isRecord(value)) throw new Error(`${label} JSONL line ${index} must be an object: ${file}`);
+    assertUniqueKeys(line, `${label} JSONL line ${index}`, file);
     yield { line, value };
   }
 }
 
-export async function validateJsonl(file: string | undefined, label: string): Promise<void> {
+export async function validateJsonl(
+  file: string | undefined,
+  label: string,
+  inspect?: (value: Record<string, unknown>) => void
+): Promise<void> {
   if (!file || !(await pathExists(file))) return;
-  for await (const _entry of jsonlRows(file, label)) { /* 逐列驗證，不保留解析結果。 */ }
+  // 原本先檢查整份格式，再檢查 ID。維持錯誤優先序，檢查期間不得寫入。
+  let failure: { error: unknown } | undefined;
+  for await (const { value } of jsonlRows(file, label)) {
+    if (!inspect || failure) continue;
+    try { inspect(value); }
+    catch (error) { failure = { error }; }
+  }
+  if (failure) throw failure.error;
 }
 
 export async function rewriteJsonl(
@@ -81,9 +101,20 @@ export async function rewriteJsonl(
   // 保留原始內容列；實際移除資料時才套用既有空白列與尾端換行規則。
   if (changed) {
     async function* retained(): AsyncGenerator<string> {
+      // 依序合併短列，避免每一列都等待一次檔案寫入。
+      let batch = "";
+      let bytes = 0;
       for await (const { line, value } of jsonlRows(file!, label)) {
-        if (keep(value)) yield `${line}\n`;
+        if (!keep(value)) continue;
+        batch += `${line}\n`;
+        bytes += Buffer.byteLength(line) + 1;
+        if (bytes >= 64 * 1024) {
+          yield batch;
+          batch = "";
+          bytes = 0;
+        }
       }
+      if (batch) yield batch;
     }
     await atomicRewrite(file, retained(), inventory);
     markChanged?.();

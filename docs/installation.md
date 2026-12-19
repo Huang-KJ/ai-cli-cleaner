@@ -9,7 +9,7 @@ For the usual npm installation, start with [README](../README.md#install). This 
 | Operating system | macOS 26 or later, or Linux with kernel 4.18 or later and procfs mounted at `/proc` |
 | Processor | x64 or arm64 (Intel or Apple Silicon on macOS) |
 | Node.js | `^22.22.2`, `^24.15.0`, or `^26.0.0` |
-| npm | 10, 11, or 12 for installation (the npm bundled with supported Node.js works); development and CI pin 12.2.1 |
+| npm | 10, 11, or 12 for installation (the npm bundled with supported Node.js works); development and CI pin 12.2.3 |
 | System tools | macOS: executable `/bin/ps` and `/usr/sbin/lsof`. Linux: none; `lsof`, `gio`, and `trash-cli` are not needed |
 
 Install compatible Node.js and npm versions separately, then check them before installing the CLI. On Linux, official Node.js binaries also require glibc 2.28 or later; the bundled helper itself is statically linked and does not depend on the system C library. WSL 2 follows the Linux requirements; WSL 1 is refused because its kernel is older than the minimum.
@@ -43,10 +43,10 @@ git clone https://github.com/Huang-KJ/ai-cli-cleaner.git
 cd ai-cli-cleaner
 ```
 
-If your supported Node.js installation has an older npm, optionally bootstrap pinned npm 12.2.1 **before** installing dependencies. This downloads and verifies the archive's SHA-512. Choose a new absolute destination that does not exist:
+If your supported Node.js installation has an older npm, optionally bootstrap pinned npm 12.2.3 **before** installing dependencies. This downloads and verifies the archive's SHA-512. Choose a new absolute destination that does not exist:
 
 ```bash
-npm_runtime="$PWD/../ai-cleaner-npm-12.2.1"
+npm_runtime="$PWD/../ai-cleaner-npm-12.2.3"
 node scripts/bootstrap-npm.cjs "$npm_runtime"
 export PATH="$npm_runtime/node_modules/.bin:$PATH"
 npm --version

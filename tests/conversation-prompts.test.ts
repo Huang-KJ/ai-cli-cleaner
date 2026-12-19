@@ -58,6 +58,8 @@ describe("conversation prompts", () => {
   it.each([
     { keys: ["\r"], expected: [] },
     { keys: [" ", "1", "\r"], expected: [] },
+    { keys: ["\u0001", "\r"], expected: [] },
+    { keys: ["\u001bi", "\r"], expected: [] },
     { keys: ["a", "\r"], expected: ["second", "third"] },
     { keys: ["a", "a", "\r"], expected: [] },
     { keys: ["2", "i", "\r"], expected: ["third"] }
@@ -71,6 +73,16 @@ describe("conversation prompts", () => {
       ],
       pageSize: 3
     }, keys)).resolves.toEqual(expected);
+  });
+
+  it("rejects a confirmation interrupted by terminal EOF", async () => {
+    const input = Object.assign(new PassThrough(), { isTTY: true });
+    const output = new PassThrough();
+    output.resume();
+    const answer = confirmConversationDeletion({ message: "Move to Trash?" }, { input, output });
+    await nextTurn();
+    input.end();
+    await expect(answer).rejects.toMatchObject({ name: "ExitPromptError" });
   });
 
   it.each([

@@ -3,8 +3,8 @@ const { createHash } = require("node:crypto");
 const { promises: fs } = require("node:fs");
 const path = require("node:path");
 
-const version = "12.2.1";
-const integrity = "bKCmFRVT/BB+YPEYbZwQ1XUI3N5t4xKSpU1MxOjo7z3iWzKBJ0ZXRC1xFdEN+TC7N5TdywaBzf2dMXGJq/e2PQ==";
+const version = "12.2.3";
+const integrity = "ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==";
 const limit = 20 * 1024 * 1024;
 
 async function downloadArchive() {

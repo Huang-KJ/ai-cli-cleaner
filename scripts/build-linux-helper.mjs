@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { linuxHelperSources } from "../lib/linux-helper.cjs";
 
-const goVersion = "go1.27.4";
+const goVersion = "go1.27.5";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const sourceDir = path.join(root, "native", "linux-helper");
 const targets = { x64: { GOARCH: "amd64", GOAMD64: "v1" }, arm64: { GOARCH: "arm64" } };
@@ -21,22 +22,6 @@ function findGo() {
   throw new Error("Go toolchain not found.");
 }
 
-// go.mod 與非測試 .go 檔，以 / 分隔的相對路徑排序；其他檔案（.s、.syso、go.sum…）可能影響建置卻不在雜湊內，一律中止
-function listSources(dir = sourceDir, prefix = "") {
-  const found = [];
-  for (const name of readdirSync(dir)) {
-    // Go 建置會忽略以 . 或 _ 開頭的項目（例如 macOS 的 .DS_Store），不影響產物。
-    if (name.startsWith(".") || name.startsWith("_")) continue;
-    const rel = prefix + name;
-    const info = lstatSync(path.join(dir, name));
-    if (info.isSymbolicLink()) throw new Error(`Linux helper sources must not contain symbolic links: ${rel}`);
-    if (info.isDirectory()) { found.push(...listSources(path.join(dir, name), `${rel}/`)); continue; }
-    if (!info.isFile() || (rel !== "go.mod" && !name.endsWith(".go"))) throw new Error(`Unexpected file in Linux helper sources: ${rel}`);
-    if (!name.endsWith("_test.go")) found.push(rel);
-  }
-  return prefix ? found : found.sort();
-}
-
 const go = findGo();
 const env = { ...process.env, CGO_ENABLED: "0", GOOS: "linux", GOTOOLCHAIN: "local", GOFLAGS: "-mod=readonly", GOEXPERIMENT: "", GOWORK: "off" };
 delete env.GOAMD64;
@@ -44,10 +29,7 @@ delete env.GOARM64;
 const reported = execFileSync(go, ["version"], { env, encoding: "utf8" }).trim().split(/\s+/)[2];
 if (reported !== goVersion) throw new Error(`Expected ${goVersion} but ${go} reports ${reported}.`);
 
-const sources = listSources();
-const sourceHash = createHash("sha256");
-for (const rel of sources) sourceHash.update(rel).update("\0").update(readFileSync(path.join(sourceDir, rel))).update("\0");
-
+const { sources, sourceSha256 } = linuxHelperSources(sourceDir);
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const scratch = mkdtempSync(path.join(tmpdir(), "linux-helper-"));
 const binaries = {};
@@ -71,7 +53,7 @@ try {
   rmSync(scratch, { recursive: true, force: true });
 }
 
-const pinned = { formatVersion: 1, goVersion, sourceSha256: sourceHash.digest("hex"), sources, binaries };
+const pinned = { formatVersion: 1, goVersion, sourceSha256, sources, binaries };
 writeFileSync(path.join(root, "vendor", "linux-helper-provenance.json"), `${JSON.stringify(pinned)}\n`);
 const verifier = path.join(root, "lib", "linux-helper.cjs");
 writeFileSync(verifier, readFileSync(verifier, "utf8").replace(/^const pinned = .*;$/m, `const pinned = ${JSON.stringify(pinned)};`));

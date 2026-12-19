@@ -45,6 +45,28 @@ export async function fixtureTemp(prefix: string): Promise<string> {
   return registerFixtureRoot(await fs.mkdtemp(prefix));
 }
 
+export async function fixtureHomeAlias(source: string): Promise<{ path: string; root?: string }> {
+  if (!path.isAbsolute(source)) throw new Error("Test home aliases require an absolute source path.");
+  const canonical = realpathSync(source);
+  if (!roots.some((root) => within(root.canonical, canonical))) {
+    throw new Error("Test home aliases can only target registered fixture data.");
+  }
+  if (process.platform === "darwin" && canonical.startsWith("/private/var/")) {
+    const alias = canonical.slice("/private".length);
+    if (await fs.realpath(alias) === canonical) return { path: alias };
+  }
+  const root = await fixtureTemp(path.join(tmpdir(), "ai-cleaner-home-alias-"));
+  // 僅讓上層目錄有別名；復原儲存區要求 home 本身為實體目錄。
+  const alias = path.join(root, "parent");
+  try {
+    await fs.symlink(path.dirname(canonical), alias, "dir");
+  } catch (error) {
+    fixtureTrashSync(root, { recursive: true, force: true });
+    throw error;
+  }
+  return { path: path.join(alias, path.basename(canonical)), root };
+}
+
 function fixtureStaging(): string {
   if (staging) return staging;
   const configured = process.env.AI_CLEANER_FIXTURE_TRASH;

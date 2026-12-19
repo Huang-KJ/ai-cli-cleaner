@@ -33,6 +33,8 @@ The package allowlist and package-contract tests cover compiled files, bundled d
 
 Pushing a `v*` tag runs the [release workflow](../.github/workflows/release.yml); same-tag runs are serialized. Push the tag only after the complete [CI matrix](../.github/workflows/ci.yml) passes for that commit, and after reviewing [compatibility](compatibility.md), [recovery](recovery.md), and the [security policy](../SECURITY.md).
 
+The release workflow first runs the full CI matrix and the [Linux helper checks](../.github/workflows/linux-helper.yml) for the tagged commit with read-only permissions. Both must succeed before the workflow can create a Draft or publish anything.
+
 1. `draft-release` runs `npm ci` and `release:pack`, then `scripts/draft-release.mjs` attaches the archive and `SHA256SUMS` to an unpublished Draft whose version, channel, and target commit match the tag. Published, ambiguous, or mismatched existing releases stop the workflow.
 2. `publish` is the only job with an npm OIDC token. It installs no project dependencies; `scripts/publish-release.mjs` checks the archive against `SHA256SUMS`, publishes those exact bytes to npm under `latest` with provenance, and then publishes the Draft. The remote tag is re-verified before each write. A rerun skips npm when the registry already has identical bytes and stops if they differ.
 

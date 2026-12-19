@@ -899,6 +899,17 @@ describe("Codex legacy global state JSON", () => {
     expect(await fs.readFile(legacy, "utf8")).toBe(format(expected()));
   });
 
+  it("refuses invalid UTF-8 before rewriting retained legacy settings", async () => {
+    const item = await fixture();
+    const conversations = await writeConversations(item, [selected]);
+    const legacy = item.paths.globalStateFiles![0]!;
+    const original = Buffer.concat([Buffer.from(`{"pinned-thread-ids":["${selected}"],"other":"`),
+      Buffer.from([0xff]), Buffer.from('"}')]);
+    await fs.writeFile(legacy, original);
+    await expectRefused(item, conversations, /invalid UTF-8/i);
+    expect(await fs.readFile(legacy)).toEqual(original);
+  });
+
   it("rewrites other lossless layouts as two-space indented JSON", async () => {
     const item = await fixture();
     const conversations = await writeConversations(item, [selected]);

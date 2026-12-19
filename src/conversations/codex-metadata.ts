@@ -1,13 +1,13 @@
-import { promises as fs } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
+import { assertJsonRewritable, readMetadataText } from "./metadata-json.js";
 import type { TrashFn } from "../cleaners/clean.js";
 import { createMetadataPlan, type MetadataPlan, type MetadataPlanResult } from "./metadata-plan.js";
-import { validateCodexRolloutPath, validateExactStoragePath } from "./owned-paths.js";
+import { validateExactStoragePath } from "./storage-paths.js";
 import { assertConversationId, PreflightChangeError } from "./types.js";
 import { createPathWalkBudget, pathExists, readDirectoryBounded } from "../fs/paths.js";
 import {
-  assertKnownCodexDatabases, codexMetadataFiles, getCodexMetadataPaths, scopeCodexMetadata,
+  assertKnownCodexDatabases, codexJsonlIndexes, codexMetadataFiles, getCodexMetadataPaths, mapCodexMetadataPaths, scopeCodexMetadata,
   type CodexMetadataPaths, type CodexMemoryOptions
 } from "./codex-paths.js";
 import {
@@ -15,8 +15,8 @@ import {
   isLocalCodexHost, readCodexResidualIds, type CodexDatabaseSchema, type CodexTableSchema
 } from "./codex-inventory.js";
 import { isRecord } from "./metadata-values.js";
-import { codexJsonlId } from "./codex-artifacts.js";
-import { readJsonlLines, rewriteJsonl, validateJsonl } from "./metadata-jsonl.js";
+import { codexJsonlId, validateCodexRolloutPath } from "./codex-artifacts.js";
+import { rewriteJsonl, validateJsonl } from "./metadata-jsonl.js";
 import {
   columnNames, protectSqliteRewrite, protectSqliteRows, quoteIdentifier as quote, tableExists, tableNames,
   withSqliteTransaction, type SqliteSelection
@@ -118,16 +118,7 @@ export async function prepareCodexConversationMetadata(
     throw residual.changedOnly ? new PreflightChangeError(message) : new Error(message);
   }
   const ids = new Set(residual.ids);
-  for (const file of [sourcePaths.sessionIndex, sourcePaths.historyFile]) {
-    if (!file || !(await pathExists(file))) continue;
-    await validateJsonl(file, "Codex");
-    for await (const { line } of readJsonlLines(file)) {
-      if (!line.trim()) continue;
-      const row = JSON.parse(line) as Record<string, unknown>;
-      const id = codexJsonlId(row, file === sourcePaths.sessionIndex ? "index" : "history");
-      ids.add(id);
-    }
-  }
+  await validateCodexIndexes(sourcePaths, ids);
   for (const file of rollouts) {
     const rollout = await validateCodexRolloutPath(file, home);
     if (rollout.status !== "valid" || !rollout.header.id) throw new Error(`Codex rollout changed: ${file}`);
@@ -198,31 +189,11 @@ async function prepareCodexPlan(
 }
 
 function mapCodexPaths(paths: CodexPlanPaths, copies: Map<string, string>): CodexPlanPaths {
-  const map = (file: string): string => {
+  return mapCodexMetadataPaths(paths, (file) => {
     const mapped = copies.get(path.resolve(file));
     if (!mapped) throw new Error(`Codex metadata is missing a temporary preflight path: ${file}`);
     return mapped;
-  };
-  const optional = (file: string | undefined): string | undefined => file === undefined ? undefined : map(file);
-  return {
-    stateDatabase: optional(paths.stateDatabase),
-    sessionIndex: optional(paths.sessionIndex),
-    historyFile: optional(paths.historyFile),
-    globalStateFiles: paths.globalStateFiles?.map(map),
-    globalStateDatabase: optional(paths.globalStateDatabase),
-    threadHistoryDatabase: optional(paths.threadHistoryDatabase),
-    logsDatabase: optional(paths.logsDatabase),
-    goalsDatabase: optional(paths.goalsDatabase),
-    memoriesDatabase: optional(paths.memoriesDatabase),
-    memoriesV2Database: optional(paths.memoriesV2Database),
-    queueDatabase: optional(paths.queueDatabase),
-    appDatabase: optional(paths.appDatabase),
-    devAppDatabase: optional(paths.devAppDatabase),
-    threadSummariesDatabase: optional(paths.threadSummariesDatabase),
-    devThreadSummariesDatabase: optional(paths.devThreadSummariesDatabase),
-    historySnapshotsDatabase: optional(paths.historySnapshotsDatabase),
-    devHistorySnapshotsDatabase: optional(paths.devHistorySnapshotsDatabase)
-  };
+  });
 }
 
 async function deleteCodexMetadataInternal(
@@ -233,14 +204,9 @@ async function deleteCodexMetadataInternal(
 ): Promise<void> {
   const ids: ReadonlySet<unknown> = new Set(threadIds);
   await validateCodexMetadata(paths);
-  await rewriteJsonl(paths.sessionIndex, "Codex", (row) =>
-    !ids.has(codexJsonlId(row, "index")),
-    inventory
-  );
-  if (paths.historyFile) await rewriteJsonl(paths.historyFile, "Codex", (row) =>
-    !ids.has(codexJsonlId(row, "history")),
-    inventory
-  );
+  for (const [file, kind] of codexJsonlIndexes(paths)) {
+    await rewriteJsonl(file, "Codex", (row) => !ids.has(codexJsonlId(row, kind)), inventory);
+  }
   const targets = await codexGlobalTargets(paths, threadIds, false);
   for (const file of paths.globalStateFiles ?? []) await rewriteGlobalState(file, targets, inventory);
   await rewriteGlobalDatabase(paths.globalStateDatabase, targets, inventory);
@@ -260,18 +226,18 @@ async function deleteCodexDatabaseRows(
 }
 
 async function validateCodexMetadata(paths: CodexPlanPaths): Promise<void> {
-  await validateCodexJsonl(paths.sessionIndex, "index");
-  await validateCodexJsonl(paths.historyFile, "history");
+  await validateCodexIndexes(paths);
   for (const file of paths.globalStateFiles ?? []) await validateGlobalJson(file);
   await validateGlobalDatabase(paths.globalStateDatabase);
   for (const [key, schema] of codexDatabaseEntries) await validateCodexDatabase(paths[key], schema);
 }
 
-async function validateCodexJsonl(file: string | undefined, kind: "index" | "history"): Promise<void> {
-  await validateJsonl(file, "Codex");
-  if (!file || !(await pathExists(file))) return;
-  for await (const { line } of readJsonlLines(file)) {
-    if (line.trim()) codexJsonlId(JSON.parse(line), kind);
+async function validateCodexIndexes(paths: CodexPlanPaths, ids?: Set<string>): Promise<void> {
+  for (const [file, kind] of codexJsonlIndexes(paths)) {
+    await validateJsonl(file, "Codex", (row) => {
+      const id = codexJsonlId(row, kind);
+      ids?.add(id);
+    });
   }
 }
 
@@ -301,7 +267,7 @@ async function validateCodexDatabase(
 
 async function validateGlobalJson(file: string): Promise<void> {
   if (!(await pathExists(file))) return;
-  const value: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+  const value: unknown = JSON.parse(await readMetadataText(file));
   if (!isRecord(value)) throw new Error(`Unrecognized Codex global state: ${file}`);
   transformCodexGlobalJson(value, noCodexTargets);
 }
@@ -461,7 +427,7 @@ async function rewriteGlobalState(
   inventory?: MetadataInventory
 ): Promise<void> {
   if (!(await pathExists(file))) return;
-  const text = await fs.readFile(file, "utf8");
+  const text = await readMetadataText(file);
   const value: unknown = JSON.parse(text);
   if (!isRecord(value)) throw new Error(`Unrecognized Codex global state: ${file}`);
   // 併入本檔 membership（已由 codexGlobalTargets 併入時結果不變）。
@@ -479,56 +445,8 @@ function serializeGlobalJson(file: string, text: string, parsed: unknown, next: 
   const pretty = JSON.stringify(parsed, null, 2);
   if (text === pretty) return JSON.stringify(next, null, 2);
   if (text === `${pretty}\n`) return `${JSON.stringify(next, null, 2)}\n`;
-  // JSON.parse 只保留重複鍵的最後一個值，寫回會丟失前面的值。
-  if (hasDuplicateKeys(text)) {
-    throw new Error(`Codex global state contains duplicate keys that cannot be rewritten exactly; update canceled: ${file}`);
-  }
-  if (!numbersLossless(text)) {
-    throw new Error(`Codex global state contains numbers that cannot be rewritten exactly; update canceled: ${file}`);
-  }
+  assertJsonRewritable(text, "Codex global state", file);
   return `${JSON.stringify(next, null, 2)}\n`;
-}
-
-// 掃描已通過 JSON.parse 的原文，檢查任何層級的物件是否有解碼後相同的鍵。
-function hasDuplicateKeys(text: string): boolean {
-  // 物件層記錄已見鍵；陣列層為 undefined。
-  const stack: (Set<string> | undefined)[] = [];
-  let expectKey = false;
-  for (let index = 0; index < text.length; index++) {
-    const char = text[index];
-    if (char === '"') {
-      let end = index + 1;
-      while (text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
-      const keys = stack.at(-1);
-      if (expectKey && keys) {
-        const key = JSON.parse(text.slice(index, end + 1)) as string;
-        if (keys.has(key)) return true;
-        keys.add(key);
-        expectKey = false;
-      }
-      index = end;
-    } else if (char === "{") {
-      stack.push(new Set());
-      expectKey = true;
-    } else if (char === "[") {
-      stack.push(undefined);
-      expectKey = false;
-    } else if (char === "}" || char === "]") {
-      stack.pop();
-      expectKey = false;
-    } else if (char === ",") expectKey = stack.at(-1) !== undefined;
-  }
-  return false;
-}
-
-// 以 reviver 的原始文字比對每個數字；環境不提供原始文字時視為有損。
-function numbersLossless(text: string): boolean {
-  let lossless = true;
-  JSON.parse(text, (_key: string, value: unknown, context?: { source?: string }) => {
-    if (typeof value === "number" && String(value) !== context?.source) lossless = false;
-    return value;
-  });
-  return lossless;
 }
 
 // 頂層 global 鍵沿用既有規則並補上新結構；atom 物件套用與 SQLite 共用的 atom 規則。
@@ -731,7 +649,7 @@ async function codexGlobalTargets(paths: CodexPlanPaths, threadIds: string[], bu
   }
   for (const legacy of paths.globalStateFiles ?? []) {
     if (!(await pathExists(legacy))) continue;
-    const value: unknown = JSON.parse(await fs.readFile(legacy, "utf8"));
+    const value: unknown = JSON.parse(await readMetadataText(legacy));
     if (!isRecord(value)) throw new Error(`Unrecognized Codex global state: ${legacy}`);
     if (membershipKey in value) memberships.push(value[membershipKey]);
     for (const [key, atoms] of Object.entries(value)) {

@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { assertJsonRewritable, readMetadataText } from "./metadata-json.js";
 import { DatabaseSync } from "node:sqlite";
 import { columnNames, protectSqliteRows, tableNames, withSqliteTransaction } from "./sqlite.js";
 import { createPathWalkBudget, getCanonicalPath, pathExists, readDirectoryBounded, type PathWalkBudget } from "../fs/paths.js";
@@ -8,7 +9,7 @@ import {
   rehearseMetadata, type MetadataInventory
 } from "./metadata-safety.js";
 import { createMetadataPlan, type ProviderDeletionPlan } from "./metadata-plan.js";
-import { validateExactStoragePath } from "./owned-paths.js";
+import { validateExactStoragePath } from "./storage-paths.js";
 import { assertConversationId, type ConversationRecord } from "./types.js";
 
 async function validateGrokConversation(
@@ -86,7 +87,7 @@ async function readSummary(root: string, parts: string[]): Promise<Record<string
   const file = path.join(root, ...parts, "summary.json");
   const check = await validateExactStoragePath(file, root, [...parts, "summary.json"], "file");
   if (check.status !== "valid") throw new Error(check.status === "invalid" ? check.reason : "Grok summary is missing; conversation ownership cannot be confirmed.");
-  const value: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+  const value: unknown = JSON.parse(await readMetadataText(file));
   if (!isRecord(value)) throw new Error("Unrecognized Grok summary format.");
   assertGrokSummaryOwnership(value);
   return value;
@@ -140,7 +141,7 @@ async function assertNoGrokChildren(
 }
 
 async function editActive(file: string, id: string, inventory?: MetadataInventory): Promise<void> {
-  const source = await fs.readFile(file, "utf8");
+  const source = await readMetadataText(file);
   const rows: unknown = source.trim() ? JSON.parse(source) : [];
   if (!Array.isArray(rows) || rows.some((row) => !isRecord(row) || typeof row.session_id !== "string" ||
     !Number.isInteger(row.pid) || Number(row.pid) <= 0 || typeof row.cwd !== "string" || typeof row.opened_at !== "string")) {
@@ -155,7 +156,9 @@ async function editActive(file: string, id: string, inventory?: MetadataInventor
     }
   }
   const retained = rows.filter((row) => row.session_id !== id);
-  if (retained.length !== rows.length) await atomicRewrite(file, `${JSON.stringify(retained, null, 2)}\n`, inventory);
+  if (retained.length === rows.length) return;
+  assertJsonRewritable(source, "Grok active sessions", file);
+  await atomicRewrite(file, `${JSON.stringify(retained, null, 2)}\n`, inventory);
 }
 
 function editSearch(file: string, id: string): void {

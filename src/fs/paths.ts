@@ -1,4 +1,5 @@
 import { promises as fs, type Dirent, type Stats } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -70,6 +71,22 @@ export async function pathExists(targetPath: string): Promise<boolean> {
 
     throw error;
   }
+}
+
+// 只讀取開檔時的大小加一個位元組，避免持續增長的檔案耗盡記憶體。
+export async function readBoundedFile(handle: FileHandle, limit: number, limitMessage: string): Promise<Buffer> {
+  const stat = await handle.stat();
+  if (!stat.isFile()) throw new Error("Metadata must be a regular file.");
+  if (stat.size > limit) throw new Error(limitMessage);
+  const bytes = Buffer.allocUnsafe(stat.size + 1);
+  let total = 0;
+  while (total < bytes.length) {
+    const { bytesRead } = await handle.read(bytes, total, bytes.length - total, null);
+    if (!bytesRead) break;
+    total += bytesRead;
+  }
+  if (total !== stat.size) throw new Error("Metadata size changed while reading. Try again.");
+  return bytes.subarray(0, total);
 }
 
 export async function getPathIdentity(targetPath: string): Promise<ScanPathIdentity | undefined> {

@@ -26,7 +26,7 @@ ai-cleaner recovery inspect <id> --json
 
 `list` shows the operation ID, start time, targets, kind, and status. Use a UUID from that list with `inspect` to check the record, backup integrity, and manual recovery instructions. Inspection does not rerun deletion. JSON timestamps remain in ISO format; human-readable lists default to the system time zone. Inspection can display full data paths, so redact its output before sharing it.
 
-Journals are stored in `~/.ai-cli-cleaner/operations/`, with directory permissions `0700` and file permissions `0600`. They contain paths and operation IDs and are not uploaded automatically. Use the backup locations shown by inspection; a filename alone does not establish ownership.
+Journals are stored in `~/.ai-cli-cleaner/operations/`, with directory permissions `0700` and file permissions `0600`. Each journal is limited to 32 MiB so any successfully saved record remains readable by the recovery commands. The initial journal is written in a private sibling staging directory and published to `operations/` only after its file has been synchronized. If that initial save fails, the operation stops before its first data change and the staging directory remains at `~/.ai-cli-cleaner/.operation-<id>` as diagnostic evidence. It does not appear in `recovery list` because no operation has started. Journals contain paths and operation IDs and are not uploaded automatically. Use the backup locations shown by inspection; a filename alone does not establish ownership.
 
 | Status | Meaning and next step |
 |---|---|
@@ -48,6 +48,8 @@ On Linux, items go to the FreeDesktop.org Trash (Trash specification 1.0). The h
 When the source is on a different filesystem from the home Trash, the item goes to that filesystem's top-level `.Trash/$uid` (if `.Trash` exists and has the sticky bit) or `.Trash-$uid`. If neither is usable, the operation fails and keeps the data; it never copies across filesystems and then deletes.
 
 As on macOS, each item is first moved into `~/.ai-cli-cleaner/recovery/<id>/original/` and then into Trash. The `Path=` line in a `.trashinfo` file therefore names that private recovery location, not the data's original location. Restoring to the original path still requires the operation record and `claim.json` described in this guide. Emptying the Trash permanently deletes its items.
+
+If the Trash helper fails after claiming a source, `recovery inspect <id>` can show a `partial` operation with a `claimed` entry and an uncertain path. Check the matching `original/<slot>` inside the claim directory as well as Trash. A claim may contain multiple items, and only some may have reached Trash. Verify the source-to-slot mapping for each item before restoring it.
 
 ## Restore manually
 

@@ -17,6 +17,19 @@ afterEach(async () => {
 });
 
 describe("multi-agent conversation discovery and deletion", () => {
+  it("orders children first, preserving ties, cycles, missing parents and the last duplicate record", async () => {
+    const entry = (id: string, parentId?: string, reason = id): ConversationRecord => ({
+      key: `grok:${id}`, providerId: "grok", providerName: "Grok", id, parentId, title: id,
+      dataPaths: [], guardPaths: [], sizeBytes: 0, deleteStrategy: { kind: "indexed" },
+      warnings: [], disabledReason: reason
+    });
+    const records = [entry("root"), entry("child", "root"), entry("a", "b"), entry("b", "a"),
+      entry("leaf", "a"), entry("orphan", "absent"), entry("grandchild", "child"), entry("root", undefined, "last")];
+    const result = await deleteConversations(records, { ...localOptions(await makeHome()), dryRun: true });
+    expect(result.failures.map(({ error }) => error.message))
+      .toEqual(["leaf", "grandchild", "child", "a", "b", "orphan", "last"]);
+  });
+
   it("deletes only the selected Codex thread and exact metadata references", async () => {
     const home = await makeHome();
     const root = path.join(home, ".codex");
