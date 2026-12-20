@@ -61,7 +61,7 @@
     "prepack": "npm run check"
   },
   "dependencies": {
-    "@inquirer/core": "^12.1.2",
+    "@inquirer/core": "^13.0.0",
     "commander": "^15.1.0"
   },
   "bundleDependencies": [
