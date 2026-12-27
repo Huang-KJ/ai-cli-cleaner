@@ -26,7 +26,7 @@ Use a [supported Node.js version](compatibility.md#runtime-and-architecture) eve
 
 ## npm installation and updates
 
-The package includes compiled code, bundled runtime dependencies and native helpers. You can install it without a compiler. The `latest` tag can point to a beta. To pin a release, replace `@latest` with the exact version, such as `@0.1.0-beta.15`. The `--engine-strict` flag rejects unsupported Node.js or npm versions.
+The package includes compiled code, bundled runtime dependencies and native helpers. You can install it without a compiler. The `latest` tag can point to a beta. To pin a release, replace `@latest` with the exact version, such as `@0.1.0-beta.16`. The `--engine-strict` flag rejects unsupported Node.js or npm versions.
 
 ```bash
 npm install --global --engine-strict ai-cli-cleaner@latest
@@ -81,7 +81,7 @@ Review upstream changes before updating a checkout with your own modifications. 
 Download the versioned `.tgz` archive and `SHA256SUMS` from the same [GitHub release](https://github.com/Huang-KJ/ai-cli-cleaner/releases) into an empty directory. Use the package attachment, not GitHub’s automatic source archive. Run the following commands from that directory. Change `version` if you chose a different release.
 
 ```bash
-version=0.1.0-beta.15
+version=0.1.0-beta.16
 archive="ai-cli-cleaner-${version}.tgz"
 actual=$(shasum -a 256 "$archive") &&
   test "$actual" = "$(cat SHA256SUMS)" &&
@@ -96,7 +96,7 @@ The checksum detects a mismatch with the release file. Independent verification 
 To try the verified archive without changing your usual command or prefix, choose a new directory under a writable working directory. Run the executable by its explicit path. This isolates the installation only. The CLI still works with your account's local data and Trash.
 
 ```bash
-version=0.1.0-beta.15
+version=0.1.0-beta.16
 archive="ai-cli-cleaner-${version}.tgz"
 actual=$(shasum -a 256 "$archive") &&
   test "$actual" = "$(cat SHA256SUMS)" &&

@@ -172,7 +172,7 @@ function rowValueValid(prefix: RowPrefix, value: unknown, host: string | undefin
 }
 
 // 鍵名內嵌的 JSON 字串陣列，例如 [host, threadId]；前兩項不可為空。
-function parseTuple(text: string, length: number, field: string): string[] {
+export function parseTuple(text: string, length: number, field: string): string[] {
   let parsed: unknown;
   try { parsed = JSON.parse(text); }
   catch { throw globalFieldError(field); }

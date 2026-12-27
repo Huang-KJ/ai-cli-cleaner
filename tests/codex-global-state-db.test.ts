@@ -62,6 +62,7 @@ function globalRows(): Row[] {
 const orphan = "44444444-4444-4444-8444-444444444444";
 const ownerScope = `electron-owner-atoms:${owner}`;
 const tuple = (...items: string[]): string => json(items);
+const linkedProject = `linked:${tuple(orphan, "user-fixture", "g-p-fixture")}`;
 const recent = (hostId: string, threadId: string, file: string) => ({ hostId, threadId, path: file, updatedAt: 1 });
 // visualization-state-v3 的值依實機格式：{ [path]: { hostId, threadId, path, state } }。
 const visual = (hostId: string, threadId: string) => ({ "/v": { hostId, threadId, path: "/v", state: { zoom: 1 } } });
@@ -396,9 +397,51 @@ describe("Codex global state SQLite", () => {
     expectRemoteRetained(item.database);
   });
 
+  it.each(["full", "selected"])("handles manual linked sidebar orders during %s cleanup", async (mode) => {
+    const item = await fixture();
+    const key = "sidebar-project-thread-orders";
+    const local = (id: string) => `codex:thread:local:${id}`;
+    const cloud = `chatgpt:conversation:${selected}`;
+    const remote = `codex:thread:ssh:remote:${selected}`;
+    const orders = {
+      [linkedProject]: { threadIds: [cloud, local(selected), remote, local(kept), local(remoteOnly)], layout: "custom" },
+      "chatgpt:g-p-fixture": { threadIds: [selected, kept] },
+      "project-a": { threadIds: [selected, remoteOnly], sortKey: "manual" }
+    };
+    createSettings(item.database, [
+      ["global", key, json(orders)],
+      ["global", "thread-project-membership-host-ids", json({ [remoteOnly]: "ssh:remote" })]
+    ]);
+    const conversations = await writeConversations(item, [selected, remoteOnly]);
+    const legacy = item.paths.globalStateFiles![0]!;
+    await fs.writeFile(legacy, json({ [key]: orders }));
+    const result = mode === "full" ? await fullClean(item) : await deleteConversations(conversations, deleteOptions(item));
+    expect(result.failures).toEqual([]);
+    const retained = mode === "full" ? [cloud, remote, local(remoteOnly)] : [cloud, remote, local(kept), local(remoteOnly)];
+    const expected = {
+      [linkedProject]: { threadIds: retained, layout: "custom" },
+      "chatgpt:g-p-fixture": { threadIds: [selected, kept] },
+      "project-a": { threadIds: [remoteOnly], sortKey: "manual" }
+    };
+    expect(readSettings(item.database).get(`global|${key}`)).toBe(json(expected));
+    expect(await fs.readFile(legacy, "utf8")).toBe(json({ [key]: expected }));
+  });
+
+  it.each([null, { sortKey: 1, threadIds: [selected] }, { sortKey: "manual", threadIds: [selected, 1] }])(
+    "rejects malformed sidebar orders without exposing linked project identifiers or changing data (%j)", async (order) => {
+      const item = await fixture();
+      createSettings(item.database, [["global", "sidebar-project-thread-orders", json({ [linkedProject]: order })]]);
+      const conversations = await writeConversations(item, [selected]);
+      await expectRefused(item, conversations, /sidebar-project-thread-orders(?!.*(?:linked:|user-fixture|g-p-fixture))/);
+    }
+  );
+
   it.each([
     ["sidebar-project-thread-orders", json({ "project-a": [selected] })],
     ["sidebar-project-thread-orders", json({ "project-a": { threadIds: [selected] } })],
+    ["sidebar-project-thread-orders", json({ "linked:[]": { threadIds: [] } })],
+    ["sidebar-project-thread-orders", json({ "chatgpt:": { threadIds: [] } })],
+    ["sidebar-project-thread-orders", json({ "chatgpt:g-p-fixture": { threadIds: [null] } })],
     ["electron-thread-read-state-v1", json({ local: { [selected]: true } })],
     ["electron-thread-read-state-v1", json({ version: 1, unreadByIdentity: { [owner]: { local: { [selected]: true } } } })],
     ["thread-project-assignments", json({ [selected]: "project-a" })],

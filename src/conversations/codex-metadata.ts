@@ -25,7 +25,7 @@ import {
 } from "./sqlite.js";
 import {
   codexAtomScope, collectClientEvidence, globalFieldError, hostedFilter, hostedRemoved, isCodexAtomKey, noCodexTargets,
-  planCodexAtoms,
+  parseTuple, planCodexAtoms,
   type CodexTargets
 } from "./codex-atoms.js";
 import {
@@ -559,22 +559,42 @@ function removeThreadArray(value: unknown, ids: IdFilter, field: string): [unkno
   return [output, output.length !== value.length];
 }
 
-// 新結構每個專案為 { threadIds, sortKey }；舊 JSON 另接受 thread 陣列。
+// 連結專案混合本機和雲端對話，只比對明示為本機 Codex 的參照。
+const localThreadPrefix = "codex:thread:local:";
+
 function removeProjectOrders(value: unknown, ids: IdFilter, field: string, legacy: boolean): [unknown, boolean] {
   if (!isRecord(value)) throw globalFieldError(field);
   const orders: Record<string, unknown> = { ...value };
+  const linkedIds: IdFilter = {
+    has: (ref) => ref.startsWith(localThreadPrefix) && ids.has(ref.slice(localThreadPrefix.length))
+  };
   let changed = false;
   for (const [project, order] of Object.entries(value)) {
-    let next: unknown;
-    let orderChanged: boolean;
-    if (legacy && Array.isArray(order)) [next, orderChanged] = removeThreadArray(order, ids, field);
-    else {
-      if (!isRecord(order) || typeof order.sortKey !== "string") throw globalFieldError(`${field}.${project}`);
-      const [threadIds, threadsChanged] = removeThreadArray(order.threadIds, ids, `${field}.${project}.threadIds`);
-      [next, orderChanged] = [threadsChanged ? { ...order, threadIds } : order, threadsChanged];
+    // 專案鍵可能含帳號與使用者識別碼，錯誤訊息只標示欄位。
+    let filter = ids;
+    let manual = false;
+    if (project.startsWith("linked:")) {
+      const [, , projectId] = parseTuple(project.slice("linked:".length), 3, field);
+      if (!projectId) throw globalFieldError(field);
+      filter = linkedIds;
+      manual = true;
+    } else if (project.startsWith("chatgpt:")) {
+      if (project === "chatgpt:") throw globalFieldError(field);
+      filter = noCodexTargets.ids;
+      manual = true;
     }
-    if (orderChanged) {
-      orders[project] = next;
+    if (isRecord(order)) {
+      // 連結專案和 ChatGPT 專案的手動排序可省略 sortKey。
+      if ((!manual || "sortKey" in order) && typeof order.sortKey !== "string") {
+        throw globalFieldError(`${field}.sortKey`);
+      }
+    } else if (!legacy || !Array.isArray(order)) {
+      throw globalFieldError(field);
+    }
+    const current = Array.isArray(order) ? order : order.threadIds;
+    const [threadIds, threadsChanged] = removeThreadArray(current, filter, `${field}.threadIds`);
+    if (threadsChanged) {
+      orders[project] = Array.isArray(order) ? threadIds : { ...order, threadIds };
       changed = true;
     }
   }
