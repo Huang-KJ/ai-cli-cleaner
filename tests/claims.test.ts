@@ -72,12 +72,13 @@ describe("anchored private claims", () => {
       try {
         const source = path.join(home, name);
         await writeFile(source, "synthetic content");
+        const physicalSource = await realpath(source);
         const identity = snapshotClaimIdentity(source);
         const claim = await withOperation({ home, kind: "clean", target: ["codex"] },
           () => claimPaths(home, [{ path: source, identity }]));
         const held = claim.files.get(source)!;
         const data = JSON.parse(await readFile(path.join(claim.directory, "claim.json"), "utf8"));
-        expect(data.targets).toEqual([expect.objectContaining({ source, slot: path.basename(held) })]);
+        expect(data.targets).toEqual([expect.objectContaining({ source: physicalSource, slot: path.basename(held) })]);
         const [summary] = await listOperations(home);
         expect((await inspectOperation(summary!.id, home)).claims[0]?.targets).toEqual(data.targets);
         expect(Buffer.byteLength(`${path.basename(held)}.10000.trashinfo`)).toBeLessThanOrEqual(255);
@@ -245,11 +246,15 @@ describe("anchored private claims", () => {
     } finally { await chmod(home, 0o700); await fixtureTrash(home, { recursive: true, force: true }); }
   });
 
-  it("links durable claim recovery before the Trash helper sees a verified private path", async () => {
-    const home = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
+  it.each(["physical", "alias"])("links durable claim recovery before the Trash helper runs (home path: %s)", async (kind) => {
+    const root = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
+    const alias = kind === "alias" ? await fixtureHomeAlias(root) : undefined;
+    const home = alias?.path ?? await realpath(root);
     try {
+      expect(home === await realpath(root)).toBe(kind === "physical");
       const source = path.join(home, "source");
       await writeFile(source, "approved");
+      const physicalSource = await realpath(source);
       const expected = new Map([[source, snapshotClaimIdentity(source)]]);
       await withOperation({ home, kind: "clean", target: ["codex"] }, async () => {
         await wrapOperationTrash((paths, identities) => moveToSystemTrash(paths, identities!, {
@@ -260,7 +265,11 @@ describe("anchored private claims", () => {
             const inspected = await inspectOperation(summary!.id, home);
             expect(inspected.claims).toHaveLength(1);
             expect(inspected.claims[0]?.state).toBe("claimed");
-            expect(inspected.operation.claims?.[0]?.paths).toEqual([source]);
+            expect(inspected.operation.plannedPaths).toEqual([source]);
+            expect(inspected.operation.claims?.[0]?.paths).toEqual([physicalSource]);
+            expect(inspected.claims[0]?.targets).toEqual([
+              expect.objectContaining({ source: physicalSource, slot: "000-source" })
+            ]);
             await rename(files[0]!, path.join(home, "trash-result"));
           }
         }))([source], expected);
@@ -268,7 +277,10 @@ describe("anchored private claims", () => {
       const [summary] = await listOperations(home);
       expect((await inspectOperation(summary!.id, home)).claims[0]?.state).toBe("trashed");
       expect(await readFile(path.join(home, "trash-result"), "utf8")).toBe("approved");
-    } finally { await fixtureTrash(home, { recursive: true, force: true }); }
+    } finally {
+      if (alias?.root) await fixtureTrash(alias.root, { recursive: true });
+      await fixtureTrash(root, { recursive: true, force: true });
+    }
   });
 
   it("carries the original approved identity across operation journal waits", async () => {

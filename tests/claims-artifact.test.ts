@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
+import { fixtureHomeAlias, fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 
 const { verifyClaimArtifact, claimCommand } = createRequire(import.meta.url)("../lib/claim-helper.cjs") as {
   verifyClaimArtifact(root?: string): string;
@@ -13,10 +13,13 @@ const { verifyClaimArtifact, claimCommand } = createRequire(import.meta.url)("..
 
 describe("bounded native artifact reads", () => {
   it.each(["short read", "early EOF", "growth", "replacement", "before open", "read error"])("handles %s and closes the descriptor", async (scenario) => {
-    const root = await fixtureTemp(path.join(tmpdir(), "cleaner-artifact-read-"));
-    const vendor = path.join(root, "vendor");
+    const fixture = await fixtureTemp(path.join(tmpdir(), "cleaner-artifact-read-"));
+    // 即使測試機的 TMPDIR 已是實體路徑，也要涵蓋用上層目錄別名呼叫驗證器的情況。
+    const { path: root, root: aliasRoot } = await fixtureHomeAlias(fixture);
+    const vendor = path.join(await realpath(root), "vendor");
     const file = path.join(vendor, "claims-provenance.json");
     try {
+      expect(path.dirname(vendor)).not.toBe(root);
       await mkdir(vendor);
       await mkdir(path.join(root, "native"));
       await cp(new URL("../native/claims.m", import.meta.url), path.join(root, "native/claims.m"));
@@ -83,12 +86,15 @@ describe("bounded native artifact reads", () => {
         close.mockRestore();
         open.mockRestore();
       }
-    } finally { await fixtureTrash(root, { recursive: true }); }
+    } finally {
+      if (aliasRoot) await fixtureTrash(aliasRoot, { recursive: true });
+      await fixtureTrash(fixture, { recursive: true });
+    }
   });
 
   it.each(["oversized", "directory"])("rejects %s provenance before opening it", async (scenario) => {
     const root = await fixtureTemp(path.join(tmpdir(), "cleaner-artifact-format-"));
-    const file = path.join(root, "vendor", "claims-provenance.json");
+    const file = path.join(await realpath(root), "vendor", "claims-provenance.json");
     try {
       await mkdir(path.dirname(file));
       if (scenario === "directory") await mkdir(file);
