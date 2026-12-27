@@ -261,21 +261,37 @@ describe("preflight change classification", () => {
     expect(error).not.toBeInstanceOf(PreflightChangeError);
   });
 
+  it.each(["json-mode", "json-link", "sqlite-mode", "live-sqlite-mode"] as const)(
+    "stops without retrying after a same-inode %s change", async (kind) => {
+      const item = await fixture();
+      const file = kind.startsWith("json") ? item.global : item.file;
+      await fs.chmod(file, 0o600);
+      const inventory = await createMetadataInventory([file], item.root, item.home, { liveSqlite: kind.startsWith("live") });
+      if (kind === "json-link") await fs.link(file, path.join(item.home, "alias"));
+      else await fs.chmod(file, 0o640);
+      const error = await assertMetadataInventoryUnchanged(inventory).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(PreflightChangeError);
+    });
+
   it.each([
-    ["rewrite", "open", true], ["hardlink", "open", false],
-    ["rewrite", "read", true], ["hardlink", "read", false]
+    ["rewrite", "open", true], ["hardlink", "open", false], ["mode", "open", false],
+    ["rewrite", "read", true], ["hardlink", "read", false], ["mode", "read", false]
   ] as const)("classifies a %s at private-copy %s as retryable=%s", async (kind, stage, retryable) => {
     const item = await fixture();
     const inventory = await createMetadataInventory([item.global], item.root, item.home);
     const open = fs.open.bind(fs);
+    const staging = vi.spyOn(fs, "mkdtemp");
     let changed = false;
     const change = async (): Promise<void> => {
       changed = true;
       if (kind === "rewrite") await fs.appendFile(item.global, " ");
+      else if (kind === "mode") await fs.chmod(item.global, 0o400);
       else await fs.link(item.global, path.join(item.home, "linked-global.json"));
     };
     vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
-      const watched = !changed && String(args[0]) === item.global;
+      // 建立暫存目錄前的雜湊也會開啟同一路徑，這裡只攔截真正的複製階段。
+      const watched = !changed && String(args[0]) === item.global && staging.mock.calls.length > 0;
       if (watched && stage === "open") await change();
       const handle = await open(...args);
       if (watched && stage === "read") {
@@ -306,7 +322,7 @@ describe("preflight change classification", () => {
     const open = fs.open.bind(fs);
     let replaced = false;
     vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
-      if (!replaced && String(args[0]) === item.file) {
+      if (!replaced && String(args[0]).endsWith(`-${path.basename(item.file)}`)) {
         replaced = true;
         const held = path.join(item.home, "held-shm.bin");
         await fs.rename(shm, held);
@@ -329,7 +345,7 @@ describe("preflight change classification", () => {
     const open = fs.open.bind(fs);
     let replaced = false;
     vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
-      if (!replaced && String(args[0]) === item.file) {
+      if (!replaced && String(args[0]).endsWith(`-${path.basename(item.file)}`)) {
         replaced = true;
         const held = path.join(item.home, "held-shm.bin");
         await fs.rename(shm, held);

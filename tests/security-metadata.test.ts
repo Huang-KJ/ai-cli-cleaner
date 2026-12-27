@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { prepareCodexThreadsMetadata } from "../src/conversations/codex-metadata.js";
 import { prepareGrokDeletion } from "../src/conversations/grok.js";
 import { getCodexMetadataPaths } from "../src/conversations/codex-paths.js";
@@ -111,7 +111,7 @@ describe("Codex metadata identity boundaries", () => {
   });
 });
 
-async function grokFixture(definition: string, retained: string | number | null, selected = "selected") {
+async function grokFixture(definition: string, retained: string | number | null, selected = "selected", alias?: string) {
   const { home, trash } = await fixture();
   const root = path.join(home, ".grok");
   const directory = path.join(root, "sessions", "group", selected);
@@ -121,13 +121,13 @@ async function grokFixture(definition: string, retained: string | number | null,
   const database = new DatabaseSync(file);
   try {
     database.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-      CREATE TABLE session_docs (session_id ${definition}, cwd TEXT, updated_at INTEGER, title TEXT, content TEXT, content_hash TEXT);
+      CREATE TABLE session_docs (session_id ${definition}, cwd TEXT, updated_at INTEGER, title TEXT, content TEXT, content_hash TEXT${alias ? `, "${alias}" INTEGER` : ""});
       CREATE VIRTUAL TABLE session_docs_fts USING fts5(title, content, content='session_docs', content_rowid='rowid');
       CREATE TRIGGER session_docs_ai AFTER INSERT ON session_docs BEGIN
         INSERT INTO session_docs_fts(rowid, title, content) VALUES(new.rowid, new.title, new.content); END;
       CREATE TRIGGER session_docs_ad AFTER DELETE ON session_docs BEGIN
         INSERT INTO session_docs_fts(session_docs_fts, rowid, title, content) VALUES('delete', old.rowid, old.title, old.content); END;`);
-    database.prepare("INSERT INTO session_docs VALUES (?, '/fixtures', 1, 'retained', 'preserved content', 'hash')").run(retained);
+    database.prepare("INSERT INTO session_docs(session_id, cwd, updated_at, title, content, content_hash) VALUES (?, '/fixtures', 1, 'retained', 'preserved content', 'hash')").run(retained);
   } finally { database.close(); }
   const conversation: ConversationRecord = { key: `grok:${selected}`, providerId: "grok", providerName: "Grok", id: selected,
     title: selected, sizeBytes: 1, dataPaths: [directory], guardPaths: [], warnings: [], deleteStrategy: { kind: "indexed" } };
@@ -143,6 +143,24 @@ function grokRows(file: string) {
 }
 
 describe("Grok exact search identity", () => {
+  it.each(["RowID", "_ROWID_", "Oid"])("refuses a case-insensitive SQLite row identity alias %s", async (alias) => {
+    const item = await grokFixture("TEXT PRIMARY KEY", "retained", "selected", alias);
+    const before = await fs.readFile(item.file);
+    await expect(prepareGrokDeletion(item.conversation, item.home)).rejects.toThrow(/row identity/);
+    expect(await fs.readFile(item.file)).toEqual(before);
+  });
+
+  it("checks row identity without rereading every document body", async () => {
+    const item = await grokFixture("TEXT PRIMARY KEY", "retained");
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    try {
+      await prepareGrokDeletion(item.conversation, item.home);
+      const queries = prepare.mock.calls.map(([sql]) => sql).filter((sql) => /^SELECT .* FROM "?session_docs"?\b/.test(sql));
+      expect(queries.some((sql) => /rowid, \*/i.test(sql))).toBe(false);
+      expect(queries.some((sql) => /rowid, session_id/i.test(sql))).toBe(true);
+    } finally { prepare.mockRestore(); }
+  });
+
   it("rejects invalid UTF-8 in the active registry without replacing any data", async () => {
     const item = await grokFixture("TEXT PRIMARY KEY", "retained");
     const file = path.join(item.home, ".grok", "active_sessions.json");

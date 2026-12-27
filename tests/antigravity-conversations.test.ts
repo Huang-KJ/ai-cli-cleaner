@@ -174,6 +174,32 @@ describe("Antigravity conversation cleanup", () => {
       .toEqual(metadataBefore);
   });
 
+  it.each(["summary", "history", "cache"] as const)("rejects an index-only Antigravity session after its %s entry disappears", async (source) => {
+    const home = await makeHome();
+    const cli = path.join(home, ".gemini", "antigravity-cli");
+    const file = path.join(cli, source === "summary" ? "conversation_summaries.db"
+      : source === "history" ? "history.jsonl" : "cache/last_conversations.json");
+    await mkdir(path.dirname(file), { recursive: true });
+    if (source === "summary") createSummaryDatabase(file, [[selectedId, "orphan"]]);
+    if (source === "history") await writeFile(file, `${JSON.stringify({ conversationId: selectedId })}\n`);
+    if (source === "cache") await writeFile(file, JSON.stringify({ "/fixture": selectedId }));
+    const selected = (await discoverAntigravityConversations(home)).conversations[0]!;
+    expect(selected.dataPaths).toEqual([]);
+    expect(selected.disabledReason).toBeUndefined();
+    if (source === "summary") await fs.rename(file, path.join(home, "relocated.db"));
+    else await writeFile(file, source === "history" ? "" : "{}");
+    const trash = movingTrash(home);
+    for (const dryRun of [false, true]) {
+      const result = await deleteConversations([selected], {
+        home, dryRun, trash, checkOpenPaths: async () => ({ supported: true, openPaths: [] })
+      });
+      expect(result.deleted).toEqual([]);
+      expect(result.previewed).toEqual([]);
+      expect(result.failures[0]?.error.message).toMatch(/Antigravity.*no longer exists.*rescan/);
+      expect(trash).not.toHaveBeenCalled();
+    }
+  });
+
   it("preserves deletion of a valid metadata-only Antigravity orphan", async () => {
     const home = await makeHome();
     const cli = path.join(home, ".gemini", "antigravity-cli");

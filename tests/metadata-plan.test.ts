@@ -26,6 +26,27 @@ async function fixture() {
 }
 
 describe("metadata plan lifecycle", () => {
+  it.each(["original", "working copy"] as const)(
+    "rolls back publication if an unselected index changes in the %s", async (where) => {
+      const item = await fixture();
+      const root = path.dirname(item.file);
+      const other = path.join(root, "retained.json");
+      await fs.writeFile(other, '{"theme":"dark"}');
+      const inventory = await createMetadataInventory([item.file, other], root, item.home);
+      const plan = createMetadataPlan({
+        ...item, inventory,
+        write: async (_mark, copies, mapped) => {
+          await atomicRewrite(copies.get(item.file)!, "{}\n", mapped);
+          await fs.writeFile(where === "original" ? other : copies.get(other)!, '{"theme":"light"}');
+        }
+      });
+      const trash = vi.fn(async (files: string[]) => { for (const file of files) await fixtureTrash(file); });
+      await expect(plan.execute(trash)).rejects.toMatchObject({ metadataChanged: false });
+      expect(await fs.readFile(item.file, "utf8")).toBe(item.original);
+      expect(await fs.readFile(other, "utf8")).toBe(where === "original" ? '{"theme":"light"}' : '{"theme":"dark"}');
+      expect(trash).not.toHaveBeenCalled();
+    });
+
   it("stages once, forwards a live recovery path, and clears it only after successful Trash", async () => {
     const item = await fixture();
     const beforeStage = vi.fn();
@@ -54,6 +75,39 @@ describe("metadata plan lifecycle", () => {
     expect(view.recoveryPath).toBeUndefined();
     expect(await fs.readFile(item.file, "utf8")).toBe("{}\n");
     await expect(fs.lstat(recovery)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["prepare", "execute"] as const)("prevents overlapping backups and writes during %s", async (step) => {
+    const item = await fixture();
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const beforeStage = vi.fn().mockImplementationOnce(() => {
+      started.resolve();
+      return resume.promise;
+    });
+    const write = vi.fn(async (_mark: () => void, copies: Map<string, string>) => {
+      await atomicRewrite(copies.get(item.file)!, "{}\n");
+    });
+    const plan = createMetadataPlan({ ...item, beforeStage, write });
+    const trash = vi.fn(async (files: string[]) => {
+      for (const file of files) await fixtureTrash(file);
+    });
+    const running = step === "prepare" ? plan.prepareRecovery() : plan.execute(trash);
+    await started.promise;
+    try {
+      await expect(plan.prepareRecovery()).rejects.toThrow(/already in progress/);
+      await expect(plan.execute(trash)).rejects.toThrow(/already in progress/);
+      expect(plan.recoveryPath).toBeUndefined();
+      expect(await fs.readFile(item.file, "utf8")).toBe(item.original);
+    } finally {
+      resume.resolve();
+      await running;
+    }
+    if (step === "prepare") await plan.execute(trash);
+    expect(beforeStage).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(trash).toHaveBeenCalledTimes(1);
+    expect(await fs.readFile(item.file, "utf8")).toBe("{}\n");
   });
 
   it("runs required before-write checks even when the rehearsed change set is empty", async () => {

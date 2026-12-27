@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { fixtureTempSync, fixtureTrashSync } from "./helpers/fixture-trash.js";
 
 const require = createRequire(import.meta.url);
 const { assessAudit } = require("../scripts/audit-dependencies.cjs");
@@ -18,6 +23,67 @@ function knownReport() {
 }
 
 describe("dependency advisory policy", () => {
+  it.each([
+    ["clean", 0, true],
+    ["low", 1, true],
+    ["moderate", 1, true],
+    ["high", 1, false],
+    ["clean", 1, false],
+    ["low", 0, false],
+    ["incomplete", 0, false],
+    ["contradiction", 1, false]
+  ] as const)("checks a %s npm report with exit status %d", (kind, status, accepted) => {
+    const scratch = fixtureTempSync(join(tmpdir(), "ai-cleaner-audit-"));
+    try {
+      const counts = { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 };
+      const vulnerabilities = kind === "low" || kind === "moderate" || kind === "high"
+        ? { example: { severity: kind, via: [] } } : {};
+      if (kind === "low" || kind === "moderate" || kind === "high") counts[kind] = counts.total = 1;
+      if (kind === "contradiction") counts.high = counts.total = 1;
+      const report = kind === "incomplete" ? { vulnerabilities }
+        : { auditReportVersion: 2, vulnerabilities, metadata: { vulnerabilities: counts } };
+      writeFileSync(join(scratch, "npm"), `#!/usr/bin/env node\nconsole.log(JSON.stringify(${JSON.stringify(report)}));\nprocess.exitCode = ${status};\n`, { mode: 0o700 });
+      const result = spawnSync(process.execPath, ["scripts/audit-dependencies.cjs"], {
+        encoding: "utf8", timeout: 10_000, env: { ...process.env, PATH: scratch + delimiter + process.env.PATH }
+      });
+      expect(result.status, result.stderr).toBe(accepted ? 0 : 1);
+      if (!accepted) expect(result.stdout).toBe("");
+    } finally {
+      fixtureTrashSync(scratch);
+    }
+  });
+
+  it("rejects a high count in an otherwise empty report", () => {
+    expect(() => assessAudit({
+      auditReportVersion: 2,
+      vulnerabilities: {},
+      metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 1, critical: 0, total: 1 } }
+    })).toThrow(/audit/i);
+  });
+
+  it.each([
+    { high: 0, total: 1 },
+    { low: 1, total: 0 },
+    { low: 1, total: 2 },
+    { low: 1, total: 1, critical: -1 },
+    { low: 1, total: 1, moderate: "0" },
+    { low: 1, total: 1, unknown: 1 }
+  ])("rejects an inconsistent severity summary %j", (counts) => {
+    expect(() => assessAudit({
+      auditReportVersion: 2,
+      vulnerabilities: { example: { severity: "low", via: [] } },
+      metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, ...counts } }
+    })).toThrow(/audit/i);
+  });
+
+  it("rejects an unsupported report version", () => {
+    expect(() => assessAudit({
+      auditReportVersion: 1,
+      vulnerabilities: {},
+      metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }
+    })).toThrow(/audit/i);
+  });
+
   it("blocks a five-package advisory chain without exceptions", () => {
     expect(assessAudit(knownReport())).toEqual(chain);
   });

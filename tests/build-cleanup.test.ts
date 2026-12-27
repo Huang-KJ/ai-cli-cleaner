@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -16,6 +17,50 @@ afterEach(async () => {
 });
 
 describe("recoverable build cleanup", () => {
+  it("shows upstream verification help without a build and rejects unverified Linux providers before setup", async () => {
+    const root = await fixture();
+    const script = path.join(root, "verify-upstream.mjs");
+    await fs.copyFile(new URL("../scripts/verify-upstream.mjs", import.meta.url), script);
+    const options = { cwd: root, encoding: "utf8", timeout: 5000, env: { HOME: root, TMPDIR: root, PATH: "" } } as const;
+    const help = spawnSync(process.execPath, [script], options);
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain("--run");
+    expect(help.stdout).toContain("Linux");
+    for (const args of [[], ["--provider=grok"], ["--provider=codex,antigravity"]]) {
+      const denied = spawnSync(process.execPath, ["--input-type=module", "-e",
+        'Object.defineProperty(process, "platform", { value: "linux" }); await import("./verify-upstream.mjs")',
+        "--", script, "--run", ...args], options);
+      expect(denied.status).toBe(1);
+      expect(denied.stderr).toContain("Linux verification requires an explicit");
+    }
+    expect(await fs.readdir(root)).toEqual(["verify-upstream.mjs"]);
+  });
+
+  it("rejects a Trash verification without opt-in before building or loading dist", async () => {
+    const root = await fixture();
+    const pkg = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
+    await fs.mkdir(path.join(root, "tests"));
+    await fs.copyFile(new URL("verify-trash.mjs", import.meta.url), path.join(root, "tests", "verify-trash.mjs"));
+    await fs.writeFile(path.join(root, "package.json"), JSON.stringify({
+      name: "synthetic-trash-check", version: "1.0.0",
+      scripts: { "verify:trash": pkg.scripts["verify:trash"], build: `node -e "require('node:fs').writeFileSync('built','started'); process.exit(9)"` }
+    }));
+    const result = spawnSync("npm", ["run", "verify:trash"], {
+      cwd: root, timeout: 10_000, encoding: "utf8",
+      env: { ...process.env, HOME: root, npm_config_cache: path.join(root, "cache"), npm_config_offline: "true" }
+    });
+    await expect(fs.lstat(path.join(root, "built"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("npm run verify:trash -- --run");
+    const optedIn = spawnSync("npm", ["run", "verify:trash", "--", "--run"], {
+      cwd: root, timeout: 10_000, encoding: "utf8",
+      env: { ...process.env, HOME: root, npm_config_cache: path.join(root, "cache"), npm_config_offline: "true" }
+    });
+    expect(optedIn.status).not.toBe(0);
+    expect(optedIn.stderr).not.toContain("ERR_MODULE_NOT_FOUND");
+    expect(await fs.readFile(path.join(root, "built"), "utf8")).toBe("started");
+  });
+
   it("uses the native helper with the literal directory and preserves its bytes on failure", async () => {
     const root = await fixture();
     const directory = path.join(root, "dist [literal]*");

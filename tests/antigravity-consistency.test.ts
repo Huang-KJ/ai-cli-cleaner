@@ -18,6 +18,30 @@ afterEach(async () => {
 });
 
 describe("Antigravity post-trash consistency", () => {
+  it.each([
+    ["{broken", /Invalid Antigravity JSONL at line 2/],
+    ["null", /line 2 must be an object/],
+    ['{"conversationId":"ambiguous","conversationId":"overwritten"}', /line 2.*duplicate keys/],
+    ['{"conversationId":"a","conversation_id":"b"}', /ID fields do not match/]
+  ] as const)("keeps valid history records visible but disables deletion for %s", async (invalid, reason) => {
+    const fixture = await makeFixture();
+    const original = await fs.readFile(fixture.history, "utf8") + invalid + "\n" +
+      JSON.stringify({ conversationId: other, display: "retained" }) + "\n";
+    await fs.writeFile(fixture.history, original);
+    const discovery = await discoverConversations(["antigravity"], { home: fixture.home });
+    expect(discovery.conversations.map((item) => item.id).sort()).toEqual([id, other]);
+    expect(discovery.warnings.join("\n")).toMatch(reason);
+    for (const item of discovery.conversations) expect(item.disabledReason).toMatch(reason);
+    const result = await deleteConversations(discovery.conversations, {
+      home: fixture.home, checkOpenPaths: closed, trash: fixture.move
+    });
+    expect(result.failures.map(({ error }) => error.message)).toEqual(
+      discovery.conversations.map(({ disabledReason }) => disabledReason)
+    );
+    expect(await fs.readFile(fixture.history, "utf8")).toBe(original);
+    expect(await fs.readFile(path.join(fixture.data, "artifact.txt"), "utf8")).toBe("original artifact");
+  });
+
   it.each(["trash", "metadata-check"] as const)("retains metadata if a selected artifact appears during %s", async (timing) => {
     const fixture = await makeFixture();
     const original = await fs.readFile(fixture.file);
@@ -41,6 +65,36 @@ describe("Antigravity post-trash consistency", () => {
     expect(await fs.readFile(fixture.file)).toEqual(original);
     expect(await fs.readFile(fixture.history, "utf8")).toBe(history);
     expect(await fs.readFile(fixture.added, "utf8")).toBe("new artifact");
+  });
+
+  it.each(["summary", "history"] as const)("rejects a %s reference reintroduced into the staged copy", async (kind) => {
+    const fixture = await makeFixture();
+    const original = await fs.readFile(fixture.file);
+    const history = await fs.readFile(fixture.history);
+    const rename = fs.rename.bind(fs);
+    vi.spyOn(fs, "rename").mockImplementation(async (source, target) => {
+      await rename(source, target);
+      const file = String(target);
+      if (!file.includes(`${path.sep}work${path.sep}`) || !file.endsWith("-history.jsonl")) return;
+      if (kind === "history") await fs.appendFile(file, history);
+      else {
+        const folder = path.dirname(file);
+        const summary = (await fs.readdir(folder)).find((name) => name.endsWith("-conversation_summaries.db"))!;
+        const database = new DatabaseSync(path.join(folder, summary));
+        try { database.prepare("INSERT INTO conversation_summaries(conversation_id) VALUES(?)").run(id); }
+        finally { database.close(); }
+      }
+    });
+    const result = await deleteConversations([fixture.selected], {
+      home: fixture.home, checkOpenPaths: closed, trash: fixture.move
+    });
+    expect(result.deleted).toEqual([]);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0]?.error.message).toMatch(new RegExp(`remains in the ${kind} index`));
+    expect(result.failures[0]).toMatchObject({ deletedPaths: [fixture.data], metadataChanged: false });
+    expect(result.failures[0]?.recoveryPath).toBeTruthy();
+    expect(await fs.readFile(fixture.file)).toEqual(original);
+    expect(await fs.readFile(fixture.history)).toEqual(history);
   });
 
   it("reports partial metadata changes and retains recovery if a selected artifact appears during metadata writing", async () => {

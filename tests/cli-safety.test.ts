@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import os from "node:os";
 import type { CleanPlan } from "../src/cleaners/plan.js";
 import { manifests } from "../src/cleaners/manifests.js";
 import { PreflightChangeError, type ConversationRecord } from "../src/conversations/types.js";
@@ -62,7 +63,165 @@ function publicCliFixture() {
   return { deps: test.dependencies, events, output: test.output };
 }
 
+describe("task guidance and scope", () => {
+  it("shows safe first steps and picker keys in the relevant help without accessing data", async () => {
+    for (const args of [[], ["--help"], ["conversations", "--help"]]) {
+      const test = fixture();
+      expect(await command(args, test.dependencies)).toBe(0);
+      const text = test.logs.join("\n");
+      expect(text).toContain("ai-cleaner conversations --dry-run");
+      if (args.length === 2) expect(text).toMatch(/\/.*(find|search)/i);
+      else expect(text).toContain("ai-cleaner clean --all --dry-run");
+      expect(test.dependencies.discoverConversations).not.toHaveBeenCalled();
+      expect(test.dependencies.prepareClean).not.toHaveBeenCalled();
+    }
+  });
+
+  it("explains an index-only change in confirmation and reports its outcome", async () => {
+    const test = cleanFixture();
+    test.plan.entries = [];
+    test.dependencies.confirm = vi.fn(async ({ message, details }) => {
+      expect(message).toMatch(/update.*index.*in place/i);
+      expect(message).not.toContain("Trash");
+      expect(message).toMatch(/memories.*kept/i);
+      expect(details?.join("\n")).toMatch(/backup.*Trash/i);
+      return true;
+    });
+    expect(await command(["clean", "-t", "opencode"], test.dependencies)).toBe(0);
+    expect(test.logs.join("\n")).toContain("Index updates completed: 1");
+    expect(test.logs.join("\n")).toContain("Only local indexes change");
+    expect(test.logs.join("\n")).not.toMatch(/No files will move|Moved to Trash: 0/);
+  });
+
+  it("distinguishes temporary copies in an index-only preview from backups created by cleanup", async () => {
+    const test = cleanFixture();
+    test.plan.entries = [];
+    expect(await command(["clean", "-t", "opencode", "--dry-run"], test.dependencies)).toBe(0);
+    expect(test.logs.join("\n")).toMatch(/temporary copies.*Trash/i);
+    expect(test.logs.join("\n")).not.toMatch(/backups.*Trash|No files will move/i);
+    expect(test.plan.execute).not.toHaveBeenCalled();
+  });
+
+  it("keeps both kinds of change and the workspace risk in the final prompt when stdout is redirected", async () => {
+    const test = cleanFixture();
+    test.plan.entries[0] = { ...test.plan.entries[0]!, providerId: "codex", pattern: "~/Documents/Codex" };
+    test.plan.updatesByProvider = { codex: 1 };
+    test.dependencies.confirm = vi.fn(async ({ message, details }) => {
+      expect(message).toContain("Memories will be kept");
+      const scope = details?.join("\n");
+      expect(scope).toMatch(/Codex.*1 item.*1 index update/);
+      expect(scope).toMatch(/backup.*Trash/i);
+      expect(scope).toContain("project files");
+      expect(scope).not.toContain("/fixture/");
+      return false;
+    });
+    expect(await command(["clean", "-t", "codex"], test.dependencies)).toBe(0);
+    expect(test.dependencies.confirm).toHaveBeenCalledOnce();
+    expect(test.plan.execute).not.toHaveBeenCalled();
+  });
+
+  it("keeps a read-only reason in details without repeating it above the list or hiding other warnings", async () => {
+    const test = fixture();
+    const item = { ...test.conversation, providerId: "claude" as const, disabledReason: "Shared records" };
+    test.dependencies.discoverConversations = async () => ({ conversations: [item], warnings: ["Shared records", "Other warning"] });
+    test.dependencies.checkbox = async ({ choices, readOnlyHint }) => {
+      expect(choices[0]!.disabled).toBe("Shared records");
+      expect(readOnlyHint).toContain("claude --dry-run");
+      return [];
+    };
+    expect(await command(["conversations", "-t", "claude", "--dry-run"], test.dependencies)).toBe(0);
+    expect(test.warnings).toEqual(["Warning: Other warning"]);
+    expect(test.logs.join("\n")).not.toMatch(/No conversations selected|clean -t claude/);
+    expect(test.dependencies.deleteConversations).not.toHaveBeenCalled();
+  });
+
+  it("shows the affected agents without private paths or unverified completion counts", async () => {
+    const test = cleanFixture();
+    test.plan.entries.push({ ...test.plan.entries[0]!, providerId: "grok", providerName: "Grok Build CLI", sizeBytes: 5700 });
+    test.plan.execute = async () => ({ deleted: [], failures: [{ providerId: "copilot", message: "busy" }] });
+    expect(await command(["clean", "--all", "--yes"], test.dependencies)).toBe(1);
+    const lines = test.logs.join("\n");
+    expect(lines).toMatch(/Grok Build CLI.*1 item.*5.7 kB/);
+    expect(lines).not.toContain("/fixture");
+    expect(lines).not.toContain("Index updates completed");
+    expect(test.errors.join("\n")).toMatch(/recovery/i);
+  });
+
+  it("never calls an unverified inventory empty and keeps the failure when returning to the menu", async () => {
+    const test = fixture();
+    test.dependencies.selectAgent = vi.fn().mockResolvedValueOnce("grok").mockResolvedValueOnce(undefined);
+    test.dependencies.discoverConversations = vi.fn(async () => ({ conversations: [], warnings: ["unreadable index"] }));
+    expect(await command(["conversations", "--dry-run"], test.dependencies)).toBe(1);
+    expect(test.dependencies.selectAgent).toHaveBeenCalledTimes(2);
+    expect(test.logs.join("\n")).not.toContain("No local conversations");
+    expect(test.warnings.join("\n")).toContain("unreadable index");
+    expect(test.errors.join("\n")).toContain("ai-cleaner doctor --target grok");
+    expect(test.dependencies.checkbox).not.toHaveBeenCalled();
+  });
+
+  it("keeps the title, workspace, ID, key and stop impact together before deleting a selection", async () => {
+    const test = fixture();
+    const sample = { ...test.conversation, workspace: "/project/北區\x1b[2J" };
+    test.dependencies.discoverConversations = async () => ({ conversations: [sample], warnings: [] });
+    test.dependencies.checkbox = async () => [sample.key];
+    const messages: string[] = [];
+    test.dependencies.confirm = async ({ message }) => { messages.push(message); return false; };
+    expect(await command(["conversations", "-t", "codex", "--force-stop"], test.dependencies)).toBe(0);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(sample.title);
+    expect(messages[0]).toContain("/project/北區\\u001b[2J");
+    expect(messages[0]).toContain("ID: fixture | Key: codex:fixture");
+    expect(messages[0]).toContain("Interrupts current work");
+    expect(test.dependencies.deleteConversations).not.toHaveBeenCalled();
+    expect(test.dependencies.stopAgents).not.toHaveBeenCalled();
+  });
+
+  it("clarifies that a selected Grok conversation leaves shared memory intact", async () => {
+    const test = fixture();
+    const sample = { ...test.conversation, providerId: "grok" as const, key: "grok:one" };
+    test.dependencies.discoverConversations = async () => ({ conversations: [sample], warnings: [] });
+    test.dependencies.checkbox = async () => [sample.key];
+    test.dependencies.confirm = async ({ message }) => {
+      expect(message).toContain("Keep memories.");
+      return false;
+    };
+    expect(await command(["conversations", "-t", "grok", "--include-memories"], test.dependencies)).toBe(0);
+    expect(test.logs.join("\n")).toMatch(/Memories: kept.*Codex/i);
+    expect(test.dependencies.deleteConversations).not.toHaveBeenCalled();
+  });
+});
+
 describe("bulk cleanup CLI", () => {
+  it.each(["darwin", "linux"] as const)("describes the Claude scope on %s", async (platform) => {
+    const current = vi.spyOn(os, "platform").mockReturnValue(platform);
+    try {
+      const test = cleanFixture();
+      expect(await command(["clean", "--target", "claude", "--dry-run", "--verbose"], test.dependencies)).toBe(0);
+      const scope = test.logs.find((line) => line.startsWith("Cleanup scope:"))!;
+      expect(scope).toContain("Claude Code: conversations");
+      expect(scope.includes("Desktop Code sidebar")).toBe(platform === "darwin");
+    } finally { current.mockRestore(); }
+  });
+
+  it.each([
+    ["clean", "--all", "--yes", "--force-stop"], ["clean", "--all", "--dry-run"],
+    ["conversations", "--target", "codex"], ["update"], ["recovery", "list"], ["recovery", "inspect", "id"]
+  ])("refuses data access on an unpatched runtime before starting %s", async (...args) => {
+    const test = stoppableCleanFixture();
+    const version = Object.getOwnPropertyDescriptor(process.versions, "node")!;
+    Object.defineProperty(process.versions, "node", { value: "26.15.0" });
+    try {
+      expect(await command(args, test.dependencies)).toBe(1);
+      expect(test.errors.join(" ")).toMatch(/Node\.js 26\.15\.0.*26\.15\.1/);
+      expect(test.dependencies.stopAgents).not.toHaveBeenCalled();
+      expect(test.dependencies.prepareClean).not.toHaveBeenCalled();
+      expect(test.dependencies.discoverConversations).not.toHaveBeenCalled();
+      expect(test.dependencies.checkForUpdate).not.toHaveBeenCalled();
+      expect(test.dependencies.listRecovery).not.toHaveBeenCalled();
+      expect(test.dependencies.inspectRecovery).not.toHaveBeenCalled();
+    } finally { Object.defineProperty(process.versions, "node", version); }
+  });
+
   it.each([
     ["clean", "--all", "--force-stop"],
     ["clean", "--target", "codex", "--dry-run", "--force-stop"],
@@ -193,6 +352,29 @@ describe("bulk cleanup CLI", () => {
     expect(test.dependencies.prepareClean).not.toHaveBeenCalled();
   });
 
+  it("names the IDE before requesting an Antigravity shutdown and keeps cancellation harmless", async () => {
+    const test = stoppableCleanFixture();
+    const notices: string[] = [];
+    test.dependencies.confirm = async ({ message }) => { notices.push(message); return false; };
+    expect(await command(["clean", "-t", "antigravity", "--force-stop"], test.dependencies)).toBe(0);
+    expect(notices[0]).toContain("Antigravity IDE");
+    expect(test.dependencies.stopAgents).not.toHaveBeenCalled();
+    expect(test.dependencies.prepareClean).not.toHaveBeenCalled();
+  });
+
+  it("warns before --yes shuts down desktop apps and never announces shutdown during preview", async () => {
+    const test = stoppableCleanFixture();
+    const events: string[] = [];
+    test.dependencies.warn = (text) => { events.push(text); };
+    test.dependencies.stopAgents = async () => { events.push("stop"); };
+    const args = ["clean", "-t", "antigravity,grok", "--force-stop", "--yes"];
+    expect(await command([...args, "--dry-run"], test.dependencies)).toBe(0);
+    expect(events).toEqual([]);
+    expect(await command(args, test.dependencies)).toBe(0);
+    expect(events).toEqual([expect.stringMatching(/Antigravity IDE.*desktop app/), "stop"]);
+    expect(test.dependencies.confirm).not.toHaveBeenCalled();
+  });
+
   it("fails closed when stopping agents fails", async () => {
     const test = fixture();
     test.dependencies.stopAgents = vi.fn(async () => { throw new Error("無法停止代理"); });
@@ -221,7 +403,7 @@ describe("bulk cleanup CLI", () => {
     }));
     test.plan.operations = ["private-index-update"];
     expect(await command(["clean", "--all", "--dry-run"], test.dependencies)).toBe(0);
-    expect(test.logs.join("\n")).toContain("Cleanup: 100 items (1 kB), 1 index updates.");
+    expect(test.logs.join("\n")).toContain("Cleanup: 100 items (1 kB), 1 index update.");
     expect(test.logs).toContain("Details: add --verbose.");
     expect(test.logs.join("\n")).not.toContain("use --dry-run to preview");
     expect(test.logs.join("\n")).not.toContain("/fixture/");
@@ -331,6 +513,7 @@ describe("selected-conversation agent shutdown", () => {
     expect(test.dependencies.discoverConversations).toHaveBeenCalledExactlyOnceWith(["codex"], { includeMemories: included });
     expect(test.dependencies.deleteConversations).toHaveBeenCalledExactlyOnceWith([test.conversation], { dryRun: false, includeMemories: included });
     expect(prompts[0]).toContain(included ? "Include supported memory records." : "Keep memories.");
+    expect(prompts[0]).toContain("Delete 1 Codex conversation and its index entries?");
   });
 
   it("stops only the selected agent after the deletion prompt explains the stop", async () => {

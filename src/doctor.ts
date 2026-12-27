@@ -1,13 +1,13 @@
 import { constants, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { assertDefaultDataRoots } from "./cleaners/manifests.js";
+import { assertDefaultDataRoots, diagnosticRoots } from "./cleaners/roots.js";
 import type { ProviderId } from "./cleaners/types.js";
 import { findRunningAgents, type StoppedAgent } from "./fs/agent-processes.js";
 import { claimHelperBinary } from "./fs/claims.js";
 import { systemTrashBinary } from "./fs/trash.js";
 import { pathExists } from "./fs/paths.js";
-import { getPlatformSupport } from "./platform.js";
+import { getNodeSupport, getPlatformSupport } from "./platform.js";
 import { systemTools, trustedToolPath } from "./fs/trusted-tools.js";
 
 export interface DoctorCheck {
@@ -40,27 +40,17 @@ export interface DoctorOptions {
   findAgents?: (targets: ProviderId[]) => Promise<StoppedAgent[]>;
 }
 
-const rootPaths: Record<ProviderId, string[]> = {
-  codex: ["~/.codex"],
-  copilot: ["~/.copilot"],
-  antigravity: ["~/.gemini/antigravity-cli", "~/.gemini/antigravity-ide", "~/.gemini/antigravity"],
-  opencode: ["~/.local/share/opencode", "~/.local/state/opencode"],
-  grok: ["~/.grok"],
-  claude: ["~/.claude"]
-};
-
 export async function runDoctor(targets: ProviderId[], options: DoctorOptions = {}): Promise<DoctorReport> {
   const home = options.home ?? homedir();
   const environment = options.environment ?? process.env;
   const platform = options.platform ?? process.platform;
   const platformSupport = getPlatformSupport(platform, options.osRelease, options.arch);
-  const version = options.nodeVersion ?? process.versions.node;
-  const range = options.nodeRange ?? "^22.22.2 || ^24.15.0 || ^26.0.0";
+  const runtime = getNodeSupport(options.nodeVersion, options.nodeRange);
   const exists = options.pathExists ?? pathExists;
   const available = options.executableAvailable ?? executableAvailable;
   const checks: DoctorCheck[] = [
     { id: "platform", ok: platformSupport.supported, message: platformSupport.message },
-    { id: "node", ok: supportsNode(version, range), message: `Node.js ${version}; supported: ${range}` }
+    { id: "node", ok: runtime.supported, message: runtime.message }
   ];
   const helpers = {
     trash: { label: "Bundled Trash helper", binary: systemTrashBinary },
@@ -104,7 +94,7 @@ export async function runDoctor(targets: ProviderId[], options: DoctorOptions = 
       rootMessage = error instanceof Error ? error.message : `${target}: data root check failed`;
     }
     const roots: DoctorReport["agents"][number]["roots"] = [];
-    for (const root of rootPaths[target]) {
+    for (const root of diagnosticRoots(target)) {
       let present = false;
       try {
         present = await exists(path.join(home, root.slice(2)));
@@ -132,17 +122,6 @@ export async function runDoctor(targets: ProviderId[], options: DoctorOptions = 
     agents.push({ providerId: target, roots, running: selected });
   }
   return { ok: checks.every((check) => check.ok), checks, agents };
-}
-
-function supportsNode(version: string, range: string): boolean {
-  const actual = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
-  if (!actual) return false;
-  return range.split("||").some((part) => {
-    const minimum = /^\s*\^(\d+)\.(\d+)\.(\d+)\s*$/.exec(part);
-    if (!minimum || actual[1] !== minimum[1]) return false;
-    return Number(actual[2]) > Number(minimum[2]) ||
-      Number(actual[2]) === Number(minimum[2]) && Number(actual[3]) >= Number(minimum[3]);
-  });
 }
 
 async function procAvailable(): Promise<boolean> {

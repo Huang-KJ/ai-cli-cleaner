@@ -10,7 +10,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
@@ -31,6 +31,7 @@ const packagedFiles = [
   "docs/compatibility.md",
   "docs/releasing.md",
   "package.json",
+  "lib/artifact.cjs",
   "lib/native-helper.cjs",
   "lib/claim-helper.cjs",
   "lib/version.cjs",
@@ -45,6 +46,30 @@ const packagedFiles = [
 ].sort();
 
 describe("package and CI contract", () => {
+  it.each([["--help"], ["--version"], ["recovery", "list", "--json"]])(
+    "keeps the noninteractive %s entry point independent of prompts and SQLite", (...args) => {
+      const home = fixtureTempSync(join(tmpdir(), "ai-cleaner-startup-"));
+      try {
+        const script = `
+          import { registerHooks } from "node:module";
+          registerHooks({ resolve(name, context, next) {
+            if (["@inquirer/core", "fast-string-width", "node:sqlite"].includes(name)) {
+              throw new Error("Unexpected startup dependency: " + name);
+            }
+            return next(name, context);
+          } });
+          process.argv = ["node", "ai-cleaner", ...${JSON.stringify(args)}];
+          await import(${JSON.stringify(pathToFileURL(join(root, "dist", "index.js")).href)});
+        `;
+        const response = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+          env: { ...process.env, HOME: home, TMPDIR: home }, cwd: home, encoding: "utf8", timeout: 10_000
+        });
+        expectSuccessful(response);
+        expect(response.stdout).toContain(args[0] === "--help" ? "Usage: ai-cleaner" : args[0] === "--version" ? packageJson.version : "[]");
+      } finally { fixtureTrashSync(home, { recursive: true }); }
+    }
+  );
+
   it("derives runtime files from regular TypeScript sources only", () => {
     const scratch = fixtureTempSync(join(tmpdir(), "ai-cli-cleaner-sources-"));
     const sources = join(scratch, "src");
@@ -75,7 +100,7 @@ describe("package and CI contract", () => {
       allowScripts: { fsevents: false },
       type: "module",
       bin: { "ai-cleaner": "./dist/index.js" },
-      files: ["dist", "lib/native-helper.cjs", "lib/claim-helper.cjs", "lib/linux-helper.cjs", "native/claims.m", "native/linux-helper", "lib/version.cjs", "vendor", "docs/*.md", "SECURITY.md", "CONTRIBUTING.md"],
+      files: ["dist", "lib/artifact.cjs", "lib/native-helper.cjs", "lib/claim-helper.cjs", "lib/linux-helper.cjs", "native/claims.m", "native/linux-helper", "lib/version.cjs", "vendor", "docs/*.md", "SECURITY.md", "CONTRIBUTING.md"],
       os: ["darwin", "linux"],
       cpu: ["x64", "arm64"],
       engines: {
@@ -188,12 +213,15 @@ describe("package and CI contract", () => {
     expect(releaseWorkflow).toContain("cancel-in-progress: false");
     expect(releaseWorkflow).toContain("timeout-minutes: 30");
     expect(releaseWorkflow).toContain("run: node scripts/draft-release.mjs");
+    expect(releaseWorkflow).toContain("snapshot: ${{ steps.draft.outputs.snapshot }}");
+    expect(releaseWorkflow.match(/package-manager-cache: false/g)).toHaveLength(2);
     // OIDC 發布權限只給不安裝開發相依套件的發布工作。
     const [buildJob, publishJob] = releaseWorkflow.split(/^  publish:$/m);
     expect(publishJob).toBeDefined();
     expect(buildJob).not.toContain("id-token");
     expect(publishJob).toContain("id-token: write");
     expect(publishJob).toContain("needs: draft-release");
+    expect(publishJob).toContain("DRAFT_SNAPSHOT: ${{ needs.draft-release.outputs.snapshot }}");
     expect(publishJob).toContain("run: node scripts/publish-release.mjs");
     expect(publishJob).not.toMatch(/npm (?:ci|install|run)|cache: npm|NODE_AUTH_TOKEN|NPM_TOKEN|secrets\./);
     const releasePins = [...releaseWorkflow.matchAll(/uses: [^@\s]+@([^\s#]+)/g)].map((match) => match[1]);
@@ -339,6 +367,17 @@ describe("package and CI contract", () => {
       });
       expectSuccessful(unpacked);
       const extractedPackage = join(unpackDirectory, "package");
+      const missingLinks: string[] = [];
+      for (const file of packagedFiles.filter((name) => name.endsWith(".md"))) {
+        const content = readFileSync(join(extractedPackage, file), "utf8");
+        for (const match of content.matchAll(/\]\((?![a-z][a-z0-9+.-]*:|#)([^\s)#]+)/gi)) {
+          const target = join(dirname(file), match[1]!).split(sep).join("/");
+          if (!archivedFiles.some((name) => name === target || name.startsWith(target + "/"))) {
+            missingLinks.push(`${file} → ${target}`);
+          }
+        }
+      }
+      expect(missingLinks).toEqual([]);
       const extractedMetadata = JSON.parse(
         readFileSync(join(extractedPackage, "package.json"), "utf8")
       ) as Record<string, any>;

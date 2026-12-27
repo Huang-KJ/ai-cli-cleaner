@@ -543,6 +543,52 @@ describe("Codex global state SQLite", () => {
     await expectRefused(item, conversations, /Unrecognized Codex global state field/);
   });
 
+  it("refuses ambiguous JSON in a settings row even when removing the entire row", async () => {
+    const item = await fixture();
+    createSettings(item.database, [
+      ["atom", `thread-workspace-state-v1:${selected}`, '{"open":true,"\\u006fpen":false}']
+    ]);
+    const conversations = await writeConversations(item, [selected]);
+    await expectRefused(item, conversations, /duplicate keys/i);
+  });
+
+  it("rejects ambiguous host evidence even if the setting would not otherwise be rewritten", async () => {
+    const item = await fixture();
+    const raw = `{"${kept}":"ssh:remote","${kept}":"local"}`;
+    createSettings(item.database, [["global", "thread-project-membership-host-ids", raw]]);
+    const conversations = await writeConversations(item, [selected]);
+    await expectRefused(item, conversations, /duplicate keys/i);
+  });
+
+  it("leaves opaque settings with 64-bit integers untouched while updating a known key", async () => {
+    const item = await fixture();
+    createSettings(item.database, [["global", "pinned-thread-ids", json([selected, kept])]],
+      "CREATE TABLE settings(scope TEXT, key TEXT, value);");
+    const database = new DatabaseSync(item.database);
+    try { database.exec("INSERT INTO settings VALUES('other', 'opaque', 9223372036854775807)"); }
+    finally { database.close(); }
+    const conversations = await writeConversations(item, [selected]);
+    const result = await deleteConversations(conversations, deleteOptions(item));
+    expect(result.failures).toEqual([]);
+    const remaining = new DatabaseSync(item.database, { readOnly: true });
+    try {
+      const query = remaining.prepare("SELECT value FROM settings ORDER BY scope");
+      query.setReadBigInts(true);
+      expect(query.all()).toEqual([{ value: json([kept]) }, { value: 9223372036854775807n }]);
+    } finally { remaining.close(); }
+  });
+
+  it("derives the selection from the validated settings and rereads them inside the transaction", async () => {
+    const item = await fixture();
+    createSettings(item.database, [["global", "pinned-thread-ids", json([selected, kept])]]);
+    const conversations = await writeConversations(item, [selected]);
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    const result = await deleteConversations(conversations, deleteOptions(item, { dryRun: true }));
+    expect(result.failures).toEqual([]);
+    expect(prepare.mock.calls.filter(([sql]) => sql === "SELECT scope, key, value FROM settings")).toHaveLength(2);
+    expect(readSettings(item.database).get("global|pinned-thread-ids")).toBe(json([selected, kept]));
+  });
+
   it("rejects a duplicated atom key within one scope", async () => {
     const item = await fixture();
     createSettings(item.database, [

@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { containsPath, createPathWalkBudget, isMissingPath, readDirectoryBounded } from "./paths.js";
-import { systemTools, toolEnvironment, trustedToolPath } from "./trusted-tools.js";
+import { isSkippableProcError, systemTools, toolEnvironment, trustedToolPath } from "./trusted-tools.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -32,27 +32,7 @@ export async function findOpenPaths(
     return { supported: false, openPaths: [] };
   }
 
-  const uniquePaths = [...new Set(paths)];
-  if (uniquePaths.length === 0) {
-    return { supported: true, openPaths: [] };
-  }
-
-  const files: string[] = [];
-  const directories: string[] = [];
-  for (const targetPath of uniquePaths) {
-    try {
-      const stat = await fs.lstat(targetPath);
-      if (stat.isDirectory()) {
-        directories.push(targetPath);
-      } else {
-        files.push(targetPath);
-      }
-    } catch (error) {
-      if (!isMissingPath(error)) {
-        throw error;
-      }
-    }
-  }
+  const { files, directories } = await classifyOpenPaths(paths);
 
   const openPaths: string[] = [];
   if (files.length > 0) {
@@ -90,12 +70,11 @@ export async function findOpenPaths(
   return { supported: true, openPaths: [...new Set(openPaths)] };
 }
 
-// 許多 Linux 發行版預設沒有 lsof；直接讀 procfs，比對語意與 lsof 版一致。
-async function findProcOpenPaths(paths: string[], procRoot: string): Promise<OpenFileCheck> {
-  const uniquePaths = [...new Set(paths)];
+// 使用 lstat 保留連結本身的類型；兩個平台都略過已不存在的路徑。
+async function classifyOpenPaths(paths: string[]): Promise<{ files: string[]; directories: string[] }> {
   const files: string[] = [];
   const directories: string[] = [];
-  for (const targetPath of uniquePaths) {
+  for (const targetPath of new Set(paths)) {
     try {
       if ((await fs.lstat(targetPath)).isDirectory()) directories.push(targetPath);
       else files.push(targetPath);
@@ -103,6 +82,12 @@ async function findProcOpenPaths(paths: string[], procRoot: string): Promise<Ope
       if (!isMissingPath(error)) throw error;
     }
   }
+  return { files, directories };
+}
+
+// 許多 Linux 發行版預設沒有 lsof；直接讀 procfs，比對語意與 lsof 版一致。
+async function findProcOpenPaths(paths: string[], procRoot: string): Promise<OpenFileCheck> {
+  const { files, directories } = await classifyOpenPaths(paths);
   if (files.length === 0 && directories.length === 0) return { supported: true, openPaths: [] };
 
   const snapshot = await readProcOpenPaths(procRoot);
@@ -185,20 +170,35 @@ async function readProcMounts(procRoot: string): Promise<Map<string, ProcMount>>
   return mounts;
 }
 
-function mountLocation(mounts: Map<string, ProcMount>, target: string): ProcMount {
-  // 先找最深的掛載點，再退回已驗證的根掛載。
+function mountPoint(mounts: Map<string, ProcMount>, target: string): string {
+  if (!path.isAbsolute(target)) throw new ProcIncomplete("Invalid mount information.");
   for (let parent = target; parent !== "/"; parent = path.dirname(parent)) {
-    const mount = mounts.get(parent);
-    if (mount) return { device: mount.device, root: path.join(mount.root, path.relative(parent, target)) };
+    if (mounts.has(parent)) return parent;
   }
-  const mount = mounts.get("/")!;
-  return { device: mount.device, root: path.join(mount.root, target) };
+  return "/";
 }
 
-// 行程已結束（ENOENT/ESRCH）或不可檢視（EACCES/EPERM，例如其他使用者）時略過該項目。
-function skippableProcError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ENOENT" || code === "ESRCH" || code === "EACCES" || code === "EPERM";
+function mountLocation(mounts: Map<string, ProcMount>, target: string): ProcMount {
+  const point = mountPoint(mounts, target);
+  const mount = mounts.get(point)!;
+  return { device: mount.device, root: path.join(mount.root, path.relative(point, target)) };
+}
+
+// 同一裝置的 bind mount 也不能跨掛載點 rename。另檢查來源本身與其下的掛載點。
+export async function assertLinuxClaimMounts(recovery: string, paths: string[], procRoot = "/proc"): Promise<void> {
+  const mounts = await readProcMounts(procRoot);
+  const destination = mountPoint(mounts, recovery);
+  const sources = new Set(paths);
+  for (const point of mounts.keys()) {
+    for (let parent = point; parent !== "/"; parent = path.dirname(parent)) {
+      if (sources.has(parent)) throw new Error("Cleanup cannot move a mount point or a directory containing one.");
+    }
+  }
+  for (const source of sources) {
+    if (mountPoint(mounts, source) !== destination) {
+      throw new Error("Cleanup requires the same filesystem and mount for the original data and private recovery storage.");
+    }
+  }
 }
 
 function openTarget(link: string): string | undefined {
@@ -271,7 +271,7 @@ async function readProcOpenPaths(procRoot: string): Promise<ProcOpenSnapshot | u
     try {
       return await read();
     } catch (error) {
-      if (skippableProcError(error)) return undefined;
+      if (isSkippableProcError(error)) return undefined;
       throw error;
     }
   };

@@ -1,5 +1,7 @@
 import { Command, CommanderError } from "commander";
+import os from "node:os";
 import { getProviderName as providerName, manifests, parseTargets } from "./cleaners/manifests.js";
+import { providerIds } from "./cleaners/roots.js";
 import type { CleanPlan } from "./cleaners/plan.js";
 import type { ProviderId } from "./cleaners/types.js";
 import {
@@ -15,7 +17,7 @@ import type {
   ConversationCheckboxPromptOptions,
   ConversationConfirmPromptOptions
 } from "./ui/conversation-prompts.js";
-import { assertSupportedPlatform } from "./platform.js";
+import { assertSupportedPlatform, getNodeSupport } from "./platform.js";
 import type { UpdateResult } from "./update.js";
 
 export interface CliDependencies {
@@ -75,16 +77,29 @@ export async function runCli(
     }
   };
   program.exitOverride();
+  program.hook("preAction", (_program, action) => {
+    if (action.name() === "doctor") return;
+    const runtime = getNodeSupport();
+    if (!runtime.supported) throw new Error(`${runtime.message}. Upgrade Node.js before continuing.`);
+  });
   program.configureOutput({
     writeOut: (message) => dependencies.log(message.trimEnd()),
     writeErr: (message) => { commanderErrorOutput += message; }
   });
   program.name("ai-cleaner")
     .description("Clean up local AI agent conversations and related data.")
-    .version(version);
+    .version(version)
+    .addHelpText("after", `
+Safe first steps
+  ai-cleaner conversations --dry-run   Check a selection
+  ai-cleaner clean --all --dry-run     Preview all agents
+  ai-cleaner doctor --all              Check readiness
+
+Memories are kept by default. Full Codex cleanup includes dated project folders.
+Run ai-cleaner <command> --help for options.`);
 
   program.command("clean")
-    .description("Move conversations and related data to Trash; keep memories by default.")
+    .description("Clean full histories and related data.")
     .option("--all", "Clean up every supported agent; keep memories unless explicitly included.")
     .option("-t, --target <targets>", targetHelp())
     .option("--dry-run", "Preview the cleanup plan without deleting original data.", false)
@@ -92,11 +107,18 @@ export async function runCli(
     .option("-v, --verbose", "Show the full cleanup scope, paths, and index updates.", false)
     .option("--force-stop", "Stop selected agents first; may close their desktop apps.", false)
     .option("-y, --yes", "Skip stop-agent and cleanup confirmation prompts.", false)
+    .addHelpText("after", `
+Preview the paths for one agent
+  ai-cleaner clean --target codex --dry-run --verbose
+
+Full cleanup includes all project files in
+~/Documents/Codex/YYYY-MM-DD when Codex is selected.
+For individual threads, try ai-cleaner conversations --dry-run.`)
     .action(async (options: { all?: boolean; target?: string; dryRun: boolean; includeMemories: boolean; verbose: boolean; forceStop: boolean; yes: boolean }) => {
       await assertPlatform();
       if (options.all && options.target !== undefined) throw new Error("Use either --all or --target, not both.");
-      if (!options.all && options.target === undefined) throw new Error("Specify --all or --target to choose what to clean up.");
-      const targets = options.all ? manifests.map((manifest) => manifest.id) : parseTargets(options.target)!;
+      if (!options.all && options.target === undefined) throw new Error("Specify --all or --target to choose what to clean up. Try ai-cleaner clean --all --dry-run.");
+      const targets = options.all ? [...providerIds] : parseTargets(options.target)!;
       if (!options.dryRun && !options.yes) {
         requireTerminal("Cleanup confirmation requires an interactive terminal. Use --dry-run to preview, or --yes to explicitly authorize non-interactive cleanup.");
       }
@@ -105,8 +127,11 @@ export async function runCli(
       if (!options.verbose) dependencies.log(options.dryRun ? "Details: add --verbose." : "Details: add --verbose; use --dry-run to preview.");
       const stopping = options.forceStop && !options.dryRun;
       if (stopping) {
-        if (!options.yes && !await dependencies.confirm({
-          message: `Stop selected agents?${stopImpact(targets)}`
+        const impact = stopImpact(targets);
+        if (options.yes) dependencies.warn(impact);
+        else if (!await dependencies.confirm({
+          message: `Stop agents? ${impact}`,
+          details: [`Agents: ${targets.join(", ")}`, "Save your work first. Cancelling cleanup later will not restart apps."]
         })) {
           dependencies.log("Agent shutdown cancelled; cleanup has not started.");
           return;
@@ -147,11 +172,17 @@ export async function runCli(
         dependencies.log("No conversation data to clean up.");
         return;
       }
-      const bytes = entries.reduce((total, entry) => total + entry.sizeBytes, 0);
-      dependencies.log(`Cleanup: ${entries.length} items (${formatBytes(bytes)}), ${plan.operations.length} index updates.`);
-      if (entries.some((entry) => entry.providerId === "codex" && entry.pattern === "~/Documents/Codex")) {
-        dependencies.warn("Includes ~/Documents/Codex/YYYY-MM-DD folders and all files inside, including project files.");
+      const { total, groups } = summarizeCleanup(targets, entries, plan);
+      dependencies.log(total);
+      if (groups.length > 1) dependencies.log(groups.join("\n"));
+      if (!entries.length) {
+        dependencies.log(options.dryRun
+          ? "Cleanup would update local indexes in place. Temporary copies may go to Trash."
+          : "Only local indexes change. Successful updates send backups to Trash.");
       }
+      const workspaceRisk = entries.some((entry) => entry.providerId === "codex" && entry.pattern === "~/Documents/Codex")
+        ? "! ~/Documents/Codex/YYYY-MM-DD: all files inside, including project files." : undefined;
+      if (workspaceRisk) dependencies.warn(workspaceRisk);
       if (options.verbose) {
         for (const entry of entries) {
           dependencies.log(`[${displayText(entry.providerName)}] ${displayText(entry.path)} (${formatBytes(entry.sizeBytes)})`);
@@ -163,9 +194,16 @@ export async function runCli(
         return;
       }
       if (!options.yes && !await dependencies.confirm({
-        message: options.includeMemories
-          ? "Move selected history, related data, and memories to Trash?"
-          : "Move selected history and related data to Trash? Memories will be kept."
+        message: !entries.length
+          ? `Update ${plan.operations.length} local ${plan.operations.length === 1 ? "index" : "indexes"} in place? ${options.includeMemories ? "Include supported memory records." : "Memories will be kept."}`
+          : options.includeMemories
+            ? "Move selected history, related data, and memories to Trash?"
+            : "Move selected history and related data to Trash? Memories will be kept.",
+        details: [
+          ...groups,
+          ...(plan.operations.length ? ["Update local indexes in place. Backups go to Trash after success."] : []),
+          ...(workspaceRisk ? [workspaceRisk] : [])
+        ]
       })) {
         dependencies.log("Deletion cancelled.");
         return;
@@ -173,21 +211,34 @@ export async function runCli(
       await dependencies.assertAgentsStopped(targets);
       dependencies.log("Cleaning…");
       const result = await plan.execute();
-      dependencies.log(`Moved to Trash: ${result.deleted.length} items; failed: ${result.failures.length}.`);
+      if (entries.length) dependencies.log(`Moved to Trash: ${countLabel(result.deleted.length, "item")}. Agents failed: ${result.failures.length}.`);
+      if (plan.operations.length && !result.failures.length) dependencies.log(`Index updates completed: ${plan.operations.length}.`);
       for (const failure of result.failures) {
         dependencies.error(`[${providerName(failure.providerId)}] ${displayText(failure.message)}`);
         if (failure.recoveryPath) dependencies.error(`Recovery data: ${displayText(failure.recoveryPath)}`);
       }
-      if (result.failures.length > 0) exitCode = 1;
+      if (result.failures.length > 0) {
+        dependencies.error("Cleanup incomplete. Inspect the recovery record before retrying.");
+        exitCode = 1;
+      }
     });
 
   program.command("conversations")
-    .description("Choose an agent and select conversations to delete.")
-    .option("-t, --target <target>", `One agent: ${manifests.map((manifest) => manifest.id).join(", ")}`)
-    .option("--dry-run", "Preview selected conversations without deleting original data.", false)
-    .option("--include-memories", "Also delete supported memory records belonging to selected conversations.", false)
-    .option("--timezone <zone>", "IANA time zone for timestamps, such as UTC; defaults to the system time zone.")
-    .option("--force-stop", "Stop selected agents before deletion; may close their desktop apps.", false)
+    .description("Browse or delete individual conversations.")
+    .option("-t, --target <target>", `One agent: ${providerIds.join(", ")}`)
+    .option("--dry-run", "Preview without deleting originals.", false)
+    .option("--include-memories", "Include supported memory records for selected Codex threads.", false)
+    .option("--timezone <zone>", "IANA zone, e.g. UTC. Defaults to system time.")
+    .option("--force-stop", "Stop the agent before deletion. May close its desktop app.", false)
+    .addHelpText("after", `
+Try the picker
+  ai-cleaner conversations --dry-run
+  / Find by title, ID, date or workspace. Enter applies.
+  Space marks a row. Tab shows details and shortcuts.
+  Esc clears the filter or goes back.
+  Enter submits all selections, including hidden rows.
+  No matches? Edit the filter or press Esc to clear it.
+  Only y on the last review page confirms deletion.`)
     .action(async (options: { target?: string; dryRun: boolean; includeMemories: boolean; forceStop: boolean; timezone?: string }) => {
       await assertPlatform();
       const formatter = dateFormatter(options.timezone);
@@ -197,32 +248,46 @@ export async function runCli(
       requireTerminal("Conversation selection requires an interactive terminal. Run this command in a terminal; use clean --dry-run to preview bulk cleanup without prompts.");
       do {
         const target = fixedTarget ?? await dependencies.selectAgent({
-          message: "Choose an AI agent",
-          choices: manifests.map((manifest) => ({ name: manifest.name, value: manifest.id }))
+          message: options.dryRun ? "Choose an agent to preview" : "Choose an agent to review",
+          choices: manifests.map((manifest) => ({
+            name: manifest.id === "claude" ? `${manifest.name}  (browse only)` : manifest.name, value: manifest.id
+          }))
         });
         if (!target) return;
-        dependencies.log(memoryNotice(options.includeMemories, true));
+        const includeRecords = target === "codex" && options.includeMemories;
+        dependencies.log(target === "codex" ? memoryNotice(includeRecords, true)
+          : options.includeMemories ? "Memories: kept. Only Codex supports per-conversation memory removal." : "Memories: kept.");
         if (!options.dryRun && !options.forceStop) await dependencies.assertAgentsStopped([target]);
         const discovery = await dependencies.discoverConversations([target], { includeMemories: options.includeMemories });
-        for (const warning of discovery.warnings) dependencies.warn(`Warning: ${displayText(warning)}`);
+        const readOnly = discovery.conversations.length > 0 && discovery.conversations.every((conversation) => conversation.disabledReason);
+        const readOnlyHint = readOnly && target === "claude" ? "ai-cleaner clean -t claude --dry-run" : undefined;
+        for (const warning of discovery.warnings) {
+          // 唯讀清單固定顯示原因，Tab 可查完整說明。其餘警告仍逐筆輸出。
+          if (readOnlyHint && discovery.conversations.every((item) => item.disabledReason === warning)) continue;
+          dependencies.warn(`Warning: ${displayText(warning)}`);
+        }
         if (discovery.conversations.some((conversation) => conversation.providerId !== target)) {
           throw new Error("Discovery returned data from another agent. Operation stopped.");
         }
         if (discovery.conversations.length === 0) {
-          dependencies.log(`No local conversations found for ${providerName(target)}.`);
+          if (discovery.warnings.length) {
+            dependencies.error(`Could not verify the ${providerName(target)} conversation list. Review the warnings.\nCheck the environment: ai-cleaner doctor --target ${target}`);
+            exitCode = 1;
+          } else {
+            dependencies.log(`No local conversations found for ${providerName(target)}.`);
+          }
           continue;
         }
         const selectedKeys = await dependencies.checkbox({
           message: `Select ${providerName(target)} conversations to ${options.dryRun ? "preview" : "delete"}`,
-          choices: discovery.conversations.map((conversation) => ({
-            name: formatConversationChoice(conversation, formatter),
-            value: conversation.key,
-            description: `ID: ${displayText(conversation.id)}${conversation.workspace ? ` | Workspace: ${displayText(conversation.workspace)}` : ""}`,
-            disabled: conversation.disabledReason ? displayText(conversation.disabledReason) : undefined
-          })),
+          heading: `${readOnly ? "History" : options.dryRun ? "Preview" : "Select"}${includeRecords ? " + memories" : ""} · ${providerName(target)}`,
+          preview: options.dryRun,
+          backLabel: fixedTarget ? "Exit" : "Back",
+          readOnlyHint,
+          choices: discovery.conversations.map((conversation) => formatConversationChoice(conversation, formatter)),
           pageSize: 18
         });
-        if (selectedKeys === undefined) continue;
+        if (selectedKeys === undefined || readOnly) continue;
         const keys = new Set(selectedKeys);
         const selected = discovery.conversations.filter((conversation) =>
           !conversation.disabledReason && keys.has(conversation.key)
@@ -234,18 +299,23 @@ export async function runCli(
         for (const warning of new Set(selected.flatMap((conversation) => conversation.warnings))) {
           dependencies.warn(`Warning: ${displayText(warning)}`);
         }
-        for (const conversation of selected) {
-          dependencies.log(`Selected: ${displayText(conversation.id)}  ${displayText(conversation.title)}`);
-        }
+        const scope = selected.length === 1 ? "conversation and its index entries" : "conversations and their index entries";
         if (!options.dryRun && !await dependencies.confirm({
           message: (options.forceStop
-            ? `Stop all running ${providerName(target)} agents and delete ${selected.length} conversations and their indexes?${stopImpact([target])}`
-            : `Delete ${selected.length} ${providerName(target)} conversations and their indexes?`)
-            + (options.includeMemories ? " Include supported memory records." : " Keep memories.")
-            + selected.map((conversation) => `\nID: ${displayText(conversation.id)} | Key: ${displayText(conversation.key)}`).join("")
+            ? `Stop all running ${providerName(target)} agents and delete ${selected.length} ${scope}? ${stopImpact([target])}`
+            : `Delete ${selected.length} ${providerName(target)} ${scope}?`)
+            + (includeRecords ? " Include supported memory records." : " Keep memories.")
+            + "\n" + selected.map((conversation, index) => [
+              `${index + 1}. ${displayText(conversation.title)}${conversation.updatedAt ? "  ·  " + formatDate(conversation.updatedAt, formatter) : ""}`,
+              conversation.workspace ? `Workspace: ${displayText(conversation.workspace)}` : "",
+              `ID: ${displayText(conversation.id)} | Key: ${displayText(conversation.key)}`
+            ].filter(Boolean).join("\n")).join("\n\n")
         })) {
           dependencies.log("Deletion cancelled.");
           continue;
+        }
+        for (const conversation of selected) {
+          dependencies.log(`Selected: ${displayText(conversation.id)}  ${displayText(conversation.title)}`);
         }
         if (options.forceStop && !options.dryRun) {
           dependencies.log(`Stopping running agents for ${providerName(target)}…`);
@@ -264,24 +334,34 @@ export async function runCli(
     });
 
   program.command("doctor")
-    .description("Check the system, required tools, data roots, and running agents.")
+    .description("Check tools, data roots and running agents.")
     .option("--all", "Check every supported agent.")
     .option("-t, --target <targets>", targetHelp())
     .option("--json", "Print JSON with ~ for data roots and no process command lines.", false)
     .action(async (options: { all?: boolean; target?: string; json: boolean }) => {
       if (options.all && options.target !== undefined) throw new Error("Use either --all or --target, not both.");
-      const targets = parseTargets(options.target) ?? manifests.map((manifest) => manifest.id);
+      const targets = parseTargets(options.target) ?? [...providerIds];
       const report = await dependencies.doctor(targets);
       if (options.json) dependencies.log(displayJson(report));
       else {
-        for (const check of report.checks) dependencies.log(`[${check.ok ? "OK" : "ATTENTION"}] ${displayText(check.message)}`);
+        const failed = report.checks.filter((check) => !check.ok);
+        const passed = report.checks.filter((check) => check.ok);
+        if (failed.length) {
+          dependencies.log(`Needs attention · ${failed.length} of ${report.checks.length} checks`);
+          for (const check of failed) dependencies.log(`[ATTENTION] ${displayText(check.message)}`);
+        }
+        if (passed.length) dependencies.log(`Passed · ${passed.length} of ${report.checks.length} checks`);
+        for (const check of passed) dependencies.log(`[OK] ${displayText(check.message)}`);
         dependencies.log(report.ok ? "Checks complete." : "Some checks need attention. No data was changed.");
+        const affected = targets.filter((target) => failed.some((check) =>
+          check.id === `agents:${target}` || check.id === `roots:${target}`));
+        if (affected.length) dependencies.log(`Recheck: ai-cleaner doctor --target ${affected.join(",")}`);
       }
       if (!report.ok) exitCode = 1;
     });
 
   program.command("update")
-    .description("Check npm for a newer version; install it with npm.")
+    .description("Check npm for a newer version.")
     .action(async () => {
       dependencies.log("Checking the npm registry…");
       const release = await dependencies.checkForUpdate(version);
@@ -290,7 +370,7 @@ export async function runCli(
     });
 
   const recovery = program.command("recovery")
-    .description("Inspect cleanup records, backup integrity, and manual recovery instructions.");
+    .description("Inspect records, backups and recovery steps.");
   recovery.command("list")
     .description("List operation summaries without reading conversation content.")
     .option("--json", "Print JSON.", false)
@@ -300,8 +380,11 @@ export async function runCli(
       const records = await dependencies.listRecovery();
       if (options.json) dependencies.log(displayJson(records));
       else if (!records.length) dependencies.log("No cleanup operations recorded.");
-      else for (const record of records) {
-        dependencies.log(`${formatDate(record.startedAt, formatter)}  ${displayText(record.id)}  ${displayText(record.kind)}  ${record.target.map(displayText).join(", ")}  ${displayText(record.status)}`);
+      else {
+        for (const record of records) {
+          dependencies.log(`${formatDate(record.startedAt, formatter)}  ${displayText(record.id)}  ${displayText(record.kind)}  ${record.target.map(displayText).join(", ")}  ${displayText(record.status)}`);
+        }
+        dependencies.log(`Inspect latest: ai-cleaner recovery inspect ${displayText(records[0]!.id)}`);
       }
     });
   recovery.command("inspect <id>")
@@ -310,7 +393,13 @@ export async function runCli(
     .action(async (id: string, options: { json: boolean }) => {
       const report = await dependencies.inspectRecovery(id);
       dependencies.log(displayJson(options.json ? report : { operation: report.operation, backups: report.backups, claims: report.claims }));
-      if (!options.json) for (const instruction of report.instructions) dependencies.log(displayText(instruction));
+      if (!options.json) {
+        const { operation, backups } = report;
+        dependencies.log(`Status: ${displayText(operation.status)} · ${operation.target.map(displayText).join(", ")}`);
+        dependencies.log(`At last check: ${operation.movedPaths.length} absent, ${operation.remainingPaths.length} remaining, ${operation.uncertainPaths.length} uncertain.`);
+        if (backups.length) dependencies.log(`Backups verified at their recorded locations: ${backups.filter((item) => item.status === "verified").length} of ${backups.length}.`);
+        for (const instruction of report.instructions) dependencies.log(displayText(instruction));
+      }
     });
 
   if (argv.length <= 2) {
@@ -332,19 +421,60 @@ export async function runCli(
 }
 
 function targetHelp(): string {
-  return `Comma-separated agents: ${manifests.map((manifest) => manifest.id).join(", ")}`;
+  return `Comma-separated agents: ${providerIds.join(", ")}`;
 }
 
 function stopImpact(targets: ProviderId[]): string {
   const apps = [targets.includes("codex") ? "ChatGPT/Codex" : "", targets.includes("claude") ? "Claude" : ""].filter(Boolean);
-  const desktopApp = apps.length ? `; may close the ${apps.join(" and ")} desktop app${apps.length > 1 ? "s" : ""}` : "";
-  return ` Interrupts current work${desktopApp}.`;
+  const affected = [];
+  if (apps.length) affected.push(`${apps.join(" and ")} desktop app${apps.length > 1 ? "s" : ""}`);
+  if (targets.includes("antigravity")) affected.push("Antigravity IDE");
+  if (targets.some((id) => id === "copilot" || id === "opencode" || id === "grok")) {
+    affected.push(apps.length ? "other apps" : "selected desktop apps");
+  }
+  return `Interrupts current work. May close ${new Intl.ListFormat("en").format(affected)}.`;
 }
 
-function formatConversationChoice(conversation: ConversationRecord, formatter: Intl.DateTimeFormat): string {
+function formatConversationChoice(conversation: ConversationRecord, formatter: Intl.DateTimeFormat) {
   const date = formatDate(conversation.updatedAt, formatter);
   const size = conversation.sizeKnown === false ? "size unknown" : formatBytes(conversation.sizeBytes);
-  return `${date}  ${displayText(conversation.title)}  (${size})`;
+  const title = displayText(conversation.title);
+  const id = displayText(conversation.id);
+  const workspace = conversation.workspace ? displayText(conversation.workspace) : undefined;
+  return {
+    name: `${date}  ${title}  (${size})`, value: conversation.key,
+    title, id, date, size, workspace,
+    description: `ID: ${id}${workspace ? ` | Workspace: ${workspace}` : ""}`,
+    disabled: conversation.disabledReason ? displayText(conversation.disabledReason) : undefined
+  };
+}
+
+function countLabel(count: number, label: string): string {
+  return `${count} ${label}${count === 1 ? "" : "s"}`;
+}
+
+function summarizeCleanup(targets: ProviderId[], entries: CleanPlan["entries"], plan: CleanPlan) {
+  const totals = new Map(targets.map((id) => [id, { items: 0, bytes: 0, updates: plan.updatesByProvider?.[id] ?? 0 }]));
+  let bytes = 0;
+  for (const entry of entries) {
+    const group = totals.get(entry.providerId);
+    bytes += entry.sizeBytes;
+    if (group) {
+      group.items++;
+      group.bytes += entry.sizeBytes;
+    }
+  }
+  const affected = [...totals].filter(([, group]) => group.items || group.updates);
+  const width = Math.max(0, ...affected.map(([id]) => providerName(id).length));
+  const groups = affected.map(([id, group]) => {
+    const counts = [];
+    if (group.items) counts.push(`${countLabel(group.items, "item")} (${formatBytes(group.bytes)})`);
+    if (group.updates) counts.push(countLabel(group.updates, "index update"));
+    return `  ${providerName(id).padEnd(width)}  ${counts.join(", ")}`;
+  });
+  const single = targets.length > 1 && affected.length === 1 ? `${providerName(affected[0]![0])} · ` : "";
+  const files = entries.length ? `${countLabel(entries.length, "item")} (${formatBytes(bytes)}), ` : "";
+  return { total: `${single}Cleanup: ${files}${countLabel(plan.operations.length, "index update")}.`, groups };
 }
 
 function writeConversationResult(
@@ -357,7 +487,7 @@ function writeConversationResult(
     const count = result.previewed.length;
     const summary = result.failures.length
       ? `Preview incomplete: ${count} checked, ${result.failures.length} failed.`
-      : `Preview complete: ${count} conversation${count === 1 ? "" : "s"} selected.`;
+      : `Preview complete: ${countLabel(count, "conversation")} selected.`;
     log(`${summary} No original data was deleted.`);
   } else {
     log(`Deleted: ${result.deleted.length}; failed: ${result.failures.length}.`);
@@ -393,8 +523,8 @@ function cleanScope(targets: ProviderId[], includeMemories: boolean): string {
     copilot: "Copilot: conversation state, indexes, and command history",
     antigravity: "Antigravity: conversations, indexes, brain, working files, generated HTML, and recent-conversation cache files, including the legacy ~/.gemini/antigravity root",
     opencode: "OpenCode: conversation databases, storage, project snapshots, and prompt history",
-    grok: `Grok: conversations, ${includeMemories ? "memories, " : ""}and the active conversation index`,
-    claude: `Claude Code: conversations, supported local Desktop Code sidebar records, prompt history, ${includeMemories ? "project and subagent memories, " : ""}file snapshots, plans, tasks, attachments, session state, shell snapshots, logs, and usage/feedback data`
+    grok: `Grok: conversations${includeMemories ? ", memories," : ""} and the active conversation index`,
+    claude: `Claude Code: conversations, ${os.platform() === "darwin" ? "supported local Desktop Code sidebar records, " : ""}prompt history, ${includeMemories ? "project and subagent memories, " : ""}file snapshots, plans, tasks, attachments, session state, shell snapshots, logs, and usage/feedback data`
   };
   return targets.map((target) => scopes[target]).join("; ");
 }

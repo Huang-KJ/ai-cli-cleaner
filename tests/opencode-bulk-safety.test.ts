@@ -35,6 +35,39 @@ function change(file: string, sql: string) {
 }
 
 describe("OpenCode bulk protected data", () => {
+  it("does not rewrite or back up a retained database again after all conversation rows were removed", async () => {
+    const item = await fixture();
+    change(item.file, "CREATE TABLE credential(id TEXT); INSERT INTO credential VALUES('synthetic');" +
+      "CREATE TABLE message(id TEXT,session_id TEXT); INSERT INTO message VALUES('m','selected')");
+    const first = await prepareClean(["opencode"], item.options);
+    expect(first.operations).toHaveLength(1);
+    expect(await first.execute()).toMatchObject({ failures: [] });
+    const original = await fs.readFile(item.file);
+    const inode = (await fs.stat(item.file)).ino;
+    const priorMoves = [...item.moved];
+    const again = await prepareClean(["opencode"], item.options);
+    expect(again.entries).toEqual([]);
+    expect(again.operations).toEqual([]);
+    expect(await again.execute()).toEqual({ deleted: [], failures: [] });
+    expect(item.moved).toEqual(priorMoves);
+    expect((await fs.stat(item.file)).ino).toBe(inode);
+    expect((await fs.readFile(item.file)).equals(original)).toBe(true);
+  });
+
+  it("still clears messages when the session table is empty", async () => {
+    const item = await fixture();
+    change(item.file, "DELETE FROM session; CREATE TABLE credential(id TEXT); INSERT INTO credential VALUES('synthetic');" +
+      "CREATE TABLE message(id TEXT,session_id TEXT); INSERT INTO message VALUES('orphan','missing')");
+    const plan = await prepareClean(["opencode"], item.options);
+    expect(plan.operations).toHaveLength(1);
+    expect(await plan.execute()).toMatchObject({ failures: [] });
+    const db = new DatabaseSync(item.file, { readOnly: true });
+    try {
+      expect(db.prepare("SELECT * FROM message").all()).toEqual([]);
+      expect(db.prepare("SELECT id FROM credential").all()).toEqual([{ id: "synthetic" }]);
+    } finally { db.close(); }
+  });
+
   it.each(["credential", "account", "account_state", "control_account", "permission"])(
     "clears conversations while preserving populated %s rows", async (table) => {
       const item = await fixture();

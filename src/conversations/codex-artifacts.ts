@@ -1,7 +1,9 @@
-import { createReadStream } from "node:fs";
-import { readJsonlLines } from "./metadata-jsonl.js";
+import { constants, promises as fs } from "node:fs";
+import { decodeMetadata, parseMetadataJson } from "./metadata-json.js";
+import { validateJsonl } from "./metadata-jsonl.js";
 import { createPathWalkBudget, readDirectoryBounded } from "../fs/paths.js";
 import path from "node:path";
+import { providerRoot } from "../cleaners/roots.js";
 import { readCodexResidualIds } from "./codex-inventory.js";
 import { assertKnownCodexDatabases, codexJsonlIndexes, getCodexMetadataPaths } from "./codex-paths.js";
 import { firstDate, firstString, isRecord, toError } from "./metadata-values.js";
@@ -27,7 +29,7 @@ export function codexArtifactOwners(name: string, ids: ReadonlySet<string>): str
 
 export function codexDirectArtifact(candidate: string, home: string): { root: string; name: string } | undefined {
   for (const root of ["shell_snapshots", "visualizations"]) {
-    const name = path.relative(path.resolve(home, ".codex", root), path.resolve(candidate));
+    const name = path.relative(path.resolve(providerRoot(home, "codex"), root), path.resolve(candidate));
     if (name && name !== "." && name !== ".." && !name.includes(path.sep) && !path.isAbsolute(name)) {
       return { root, name };
     }
@@ -54,7 +56,7 @@ export async function readCodexArtifactIds(
   selectedIds: readonly string[],
   rolloutIds?: ReadonlySet<string>
 ): Promise<Set<string>> {
-  const root = path.join(home, ".codex");
+  const root = providerRoot(home, "codex");
   selectedIds.forEach(assertConversationId);
   await assertKnownCodexDatabases(home);
   // 直接產物的點號名稱可能與僅存於記憶庫的 ID 碰撞，保留完整唯讀歸屬查核。
@@ -67,9 +69,7 @@ export async function readCodexArtifactIds(
     const checked = await validateExactStoragePath(file, root, [path.basename(file)], "file");
     if (checked.status === "missing") continue;
     if (checked.status === "invalid") throw new Error(checked.reason);
-    for await (const { line } of readJsonlLines(checked.path)) {
-      if (line.trim()) ids.add(codexJsonlId(JSON.parse(line), kind));
-    }
+    await validateJsonl(checked.path, "Codex", (row) => { ids.add(codexJsonlId(row, kind)); });
   }
   if (rolloutIds) {
     for (const id of rolloutIds) ids.add(id);
@@ -110,32 +110,36 @@ export type CodexRolloutValidation =
   | { status: "invalid"; reason: string };
 
 async function readCodexRolloutHeader(file: string): Promise<CodexRolloutHeader> {
-  const stream = createReadStream(file, {
-    encoding: "utf8",
-    highWaterMark: 16 * 1024
-  });
-  let line = "";
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const parts: Buffer[] = [];
   let bytes = 0;
   try {
-    for await (const chunk of stream) {
-      const text = String(chunk);
-      const end = text.indexOf("\n");
-      const part = end < 0 ? text : text.slice(0, end);
-      bytes += Buffer.byteLength(part, "utf8");
+    if (!(await handle.stat()).isFile()) throw new Error("Expected a regular Codex rollout file.");
+    while (true) {
+      const buffer = Buffer.alloc(Math.min(16 * 1024, MAX_ROLLOUT_HEADER_BYTES + 1 - bytes));
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (!bytesRead) break;
+      const chunk = buffer.subarray(0, bytesRead);
+      const end = chunk.indexOf(10);
+      const part = end < 0 ? chunk : chunk.subarray(0, end);
+      bytes += part.length;
       if (bytes > MAX_ROLLOUT_HEADER_BYTES) {
         throw new Error(`The first rollout line exceeds the 64 KiB (${MAX_ROLLOUT_HEADER_BYTES} bytes) limit.`);
       }
-      line += part;
+      parts.push(part);
       if (end >= 0) break;
     }
   } finally {
-    stream.destroy();
+    await handle.close();
   }
+  const line = decodeMetadata(Buffer.concat(parts, bytes), file, 1);
   if (!line.trim()) return {};
 
-  const value: unknown = JSON.parse(line.replace(/\r$/, ""));
+  const value = parseMetadataJson(line, "Codex rollout header", file);
   if (!isRecord(value)) return {};
   const payload = isRecord(value.payload) ? value.payload : value;
+  const ids = ["id", "session_id", "thread_id"].map((key) => payload[key]).filter((id) => id !== undefined);
+  if (new Set(ids).size > 1) throw new Error("Codex rollout conversation IDs do not match.");
   return {
     id: firstString(payload, ["id", "session_id", "thread_id"]),
     workspace: firstString(payload, ["cwd", "workspace"]),
@@ -178,12 +182,12 @@ async function inspectCodexRolloutStoragePath(
     return { status: "invalid", reason: `Rollout path must be absolute: ${candidate}` };
   }
   const storage = ["sessions", "archived_sessions"].find((name) => {
-    const root = path.join(home, ".codex", name);
+    const root = path.join(providerRoot(home, "codex"), name);
     const relative = path.relative(path.resolve(root), path.resolve(candidate));
     return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) &&
       !path.isAbsolute(relative) && isCodexRolloutName(relative);
   });
   if (!storage) return { status: "invalid", reason: `Rollout path is outside .codex/sessions or archived_sessions: ${candidate}` };
-  const relative = path.relative(path.resolve(path.join(home, ".codex", storage)), path.resolve(candidate));
-  return validateExactStoragePath(candidate, path.join(home, ".codex"), [storage, ...relative.split(path.sep)], "file");
+  const relative = path.relative(path.resolve(path.join(providerRoot(home, "codex"), storage)), path.resolve(candidate));
+  return validateExactStoragePath(candidate, providerRoot(home, "codex"), [storage, ...relative.split(path.sep)], "file");
 }

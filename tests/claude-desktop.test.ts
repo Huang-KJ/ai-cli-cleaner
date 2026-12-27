@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareClean } from "../src/cleaners/plan.js";
 import { inspectOperation, listOperations, withOperation, wrapOperationTrash } from "../src/recovery/operations.js";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
@@ -15,6 +15,7 @@ const anotherId = "60000000-0000-4000-8000-000000000001";
 const closed = async () => ({ supported: true, openPaths: [] });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const home of homes.splice(0)) await fixtureTrash(home, { recursive: true, force: true });
 });
@@ -62,7 +63,44 @@ async function putTranscript(home: string, id = transcriptId): Promise<string> {
   return put(home, `.claude/projects/-fixture/${id}.jsonl`, '{"type":"user","synthetic":true}\n');
 }
 
+describe("Claude cleanup on Linux", () => {
+  beforeEach(() => { vi.spyOn(os, "platform").mockReturnValue("linux"); });
+
+  it("moves only CLI data and excludes Desktop paths from open-file checks", async () => {
+    const home = await makeHome();
+    const transcript = await putTranscript(home);
+    const index = await putRecord(home);
+    const original = await fs.readFile(index);
+    const checkOpenPaths = vi.fn(async (_paths: string[]) => closed());
+    const trash = vi.fn(async (files: string[]) => {
+      for (const file of files) await fixtureTrash(file);
+    });
+    const plan = await prepareClean(["claude"], { home, trash, checkOpenPaths });
+    expect(plan.entries.map((entry) => entry.path)).toEqual([transcript]);
+    expect((await plan.execute()).failures).toEqual([]);
+    expect(trash.mock.calls.flatMap(([files]) => files)).toEqual([transcript]);
+    expect(checkOpenPaths).toHaveBeenCalled();
+    for (const [paths] of checkOpenPaths.mock.calls) expect(paths).toEqual([transcript]);
+    expect(await fs.readFile(index)).toEqual(original);
+  });
+
+  it("ignores invalid Desktop records and still rejects custom data roots", async () => {
+    const home = await makeHome();
+    const index = await putRecord(home);
+    await fs.writeFile(index, "invalid JSON");
+    const options = { home, trash: vi.fn(), checkOpenPaths: closed };
+    expect((await prepareClean(["claude"], options)).entries).toEqual([]);
+    for (const name of ["CLAUDE_CONFIG_DIR", "CLAUDE_USER_DATA_DIR"]) {
+      vi.stubEnv(name, path.join(home, "custom"));
+      await expect(prepareClean(["claude"], options)).rejects.toThrow(name);
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
 describe("Claude Desktop Code sidebar cleanup", () => {
+  beforeEach(() => { vi.spyOn(os, "platform").mockReturnValue("darwin"); });
+
   it("previews without moving files, then trashes the transcript before its Desktop index", async () => {
     const home = await makeHome();
     const transcript = await putTranscript(home);
@@ -186,7 +224,7 @@ describe("Claude Desktop Code sidebar cleanup", () => {
     expect((await fs.lstat(unnormalizedPath)).isFile()).toBe(true);
   });
 
-  it.each(["invalid JSON", "invalid schema", "filename mismatch", "symlink", "hard link", "oversized record"])(
+  it.each(["invalid JSON", "duplicate session ID", "invalid schema", "filename mismatch", "symlink", "hard link", "oversized record"])(
     "refuses %s metadata before calling Trash",
     async (kind) => {
       const home = await makeHome();
@@ -195,6 +233,7 @@ describe("Claude Desktop Code sidebar cleanup", () => {
       const valid = { sessionId: `local_${desktopId}`, createdAt: 1, lastActivityAt: 2,
         cliSessionId: transcriptId, cwd: path.join(home, "project") };
       if (kind === "invalid JSON") await fs.writeFile(file, "{");
+      else if (kind === "duplicate session ID") await fs.writeFile(file, `{"sessionId":"unrelated",${JSON.stringify(valid).slice(1)}`);
       else if (kind === "invalid schema") await fs.writeFile(file, JSON.stringify({ ...valid, createdAt: "yesterday" }));
       else if (kind === "filename mismatch") await fs.writeFile(file, JSON.stringify({ ...valid, sessionId: "local_99999999-0000-4000-8000-000000000001" }));
       else if (kind === "symlink") {

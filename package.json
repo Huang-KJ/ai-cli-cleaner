@@ -1,6 +1,6 @@
 {
   "name": "ai-cli-cleaner",
-  "version": "0.1.0-beta.13",
+  "version": "0.1.0-beta.14",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Huang-KJ/ai-cli-cleaner.git"
@@ -13,7 +13,7 @@
   "allowScripts": {
     "fsevents": false
   },
-  "description": "Safely delete local conversations from Codex, Copilot, Antigravity, OpenCode, Grok, and Claude Code.",
+  "description": "Preview and remove local conversations from Codex, GitHub Copilot, Antigravity, OpenCode, Grok, and Claude Code on macOS and Linux.",
   "keywords": [
     "ai-agent",
     "cli",
@@ -34,6 +34,7 @@
   },
   "files": [
     "dist",
+    "lib/artifact.cjs",
     "lib/native-helper.cjs",
     "lib/claim-helper.cjs",
     "lib/linux-helper.cjs",
@@ -55,22 +56,24 @@
     "pretest": "npm run build",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.test.json",
-    "verify:trash": "npm run build && node tests/verify-trash.mjs",
+    "verify:trash": "node tests/verify-trash.mjs",
     "check": "npm run typecheck && npm test",
     "release:pack": "node scripts/package-release.mjs",
     "prepack": "npm run check"
   },
   "dependencies": {
     "@inquirer/core": "^12.1.2",
-    "commander": "^15.1.0"
+    "commander": "^15.1.0",
+    "fast-string-width": "^3.0.2"
   },
   "bundleDependencies": [
     "@inquirer/core",
-    "commander"
+    "commander",
+    "fast-string-width"
   ],
   "devDependencies": {
-    "@types/node": "^22.20.7",
-    "typescript": "^7.0.2",
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
   "os": [
@@ -82,7 +85,7 @@
     "arm64"
   ],
   "engines": {
-    "node": "^22.22.2 || ^24.15.0 || ^26.0.0",
+    "node": "^22.24.0 || ^24.24.0 || ^26.15.1",
     "npm": ">=10 <13"
   },
   "license": "MIT",

@@ -1,5 +1,8 @@
 import { createRequire } from "node:module";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { recordPathClaim, withOperation } from "../src/recovery/operations.js";
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -87,6 +90,82 @@ describe("Linux private temporary root", () => {
     await fs.chmod(root, mode);
     return root;
   }
+
+  // 隔離子程序只模擬平台判斷，實際執行建置後的入口與暫存目錄操作。
+  function linuxCommand(root: string, temp: string, args: string[]) {
+    const script = `
+      Object.defineProperty(process, "platform", { value: "linux" });
+      process.argv = [process.execPath, "ai-cleaner", ...process.argv.slice(1)];
+      await import(${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)});
+    `;
+    return spawnSync(process.execPath, ["--input-type=module", "-e", script, "--", ...args], {
+      cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8", timeout: 10_000,
+      env: { ...process.env, HOME: root, TMPDIR: temp }
+    });
+  }
+
+  it.each([["--help"], ["--version"], ["doctor", "--all", "--json"], ["recovery", "list", "--json"]])(
+    "does not create a private directory for %s on a shared Linux tmpdir", async (...args) => {
+      const root = await base(0o700);
+      const shared = path.join(root, "shared");
+      await fs.mkdir(shared);
+      await fs.chmod(shared, 0o1777);
+      const result = linuxCommand(root, shared, args);
+      expect(result.error).toBeUndefined();
+      if (args[0] === "doctor") {
+        expect(JSON.parse(result.stdout).checks).toBeInstanceOf(Array);
+      } else expect(result.status, result.stderr).toBe(0);
+      expect(await fs.readdir(shared)).toEqual([]);
+    }
+  );
+
+  it("allows read-only recovery with an unavailable tmpdir", async () => {
+    const root = await base(0o700);
+    const result = linuxCommand(root, path.join(root, "missing"), ["recovery", "list", "--json"]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual([]);
+  });
+
+  it("still rejects a non-private Linux temporary root before scanning cleanup data", async () => {
+    const root = await base(0o700);
+    const shared = path.join(root, "shared");
+    const unsafe = path.join(shared, `ai-cli-cleaner-${uid}`);
+    await fs.mkdir(unsafe, { recursive: true });
+    await fs.chmod(shared, 0o1777);
+    await fs.chmod(unsafe, 0o755);
+    const result = linuxCommand(root, shared, ["clean", "--target", "grok", "--dry-run"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/Set TMPDIR to a private directory/);
+    expect(await fs.readdir(unsafe)).toEqual([]);
+  });
+
+  it("inspects existing temporary claims and leaves missing roots pending without creating them", async () => {
+    const root = await base(0o700);
+    const shared = path.join(root, "shared");
+    await fs.mkdir(shared);
+    await fs.chmod(shared, 0o1777);
+    vi.stubEnv("TMPDIR", shared);
+    const privateRoot = usePrivateTemporaryRoot("linux", shared)!;
+    const directory = path.join(privateRoot, ".ai-cli-cleaner", "recovery", randomUUID());
+    const source = path.join(privateRoot, "source");
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    await fs.writeFile(path.join(directory, "claim.json"), JSON.stringify({
+      formatVersion: 1, directory, state: "trashed", targets: [{ source, slot: "000-source" }]
+    }), { mode: 0o600 });
+    await withOperation({ home: root, kind: "clean", target: ["grok"] }, async () => {
+      await recordPathClaim(directory, [source], privateRoot);
+    });
+    const [operation] = await fs.readdir(path.join(root, ".ai-cli-cleaner", "operations"));
+    const args = ["recovery", "inspect", operation!, "--json"];
+    const present = linuxCommand(root, shared, args);
+    expect(present.status, present.stderr).toBe(0);
+    expect(JSON.parse(present.stdout).claims[0].status).toBe("recorded");
+    await fs.rename(privateRoot, path.join(root, "old-root"));
+    const missing = linuxCommand(root, shared, args);
+    expect(missing.status, missing.stderr).toBe(0);
+    expect(JSON.parse(missing.stdout).claims[0].status).toBe("pending");
+    expect(await fs.readdir(shared)).toEqual([]);
+  });
 
   it("leaves macOS and an already private Linux tmpdir unchanged", async () => {
     const root = await base(0o700);

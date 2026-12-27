@@ -19,6 +19,8 @@ jobs:
     uses: ./.github/workflows/linux-helper.yml
   draft-release:
     needs: [ci, linux-helper]
+    outputs:
+      snapshot: ${{ steps.draft.outputs.snapshot }}
     runs-on: macos-26
     timeout-minutes: 30
     permissions:
@@ -31,7 +33,7 @@ jobs:
         with:
           node-version: 24
           check-latest: true
-          cache: npm
+          package-manager-cache: false
       - name: Install pinned npm in runner temp
         run: |
           node scripts/bootstrap-npm.cjs "$RUNNER_TEMP/ai-cleaner-npm"
@@ -40,6 +42,7 @@ jobs:
       - name: Check and package release
         run: npm run release:pack
       - name: Create or update unpublished draft
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -69,6 +72,7 @@ jobs:
         with:
           node-version: 24
           check-latest: true
+          package-manager-cache: false
       - name: Install pinned npm in runner temp
         run: |
           node scripts/bootstrap-npm.cjs "$RUNNER_TEMP/ai-cleaner-npm"
@@ -81,4 +85,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
+          DRAFT_SNAPSHOT: ${{ needs.draft-release.outputs.snapshot }}
         run: node scripts/publish-release.mjs

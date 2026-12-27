@@ -1,16 +1,20 @@
-import { recordMetadata, sha256 } from "../recovery/operations.js";
-import { privateDirectory, readPrivateFile, syncDirectory, syncPrivateFile } from "../recovery/storage.js";
+import { assertOperationActive, recordMetadata, sha256 } from "../recovery/operations.js";
+import { assertClaimFilesystem, privateDirectory, readPrivateFile, syncDirectory, syncPrivateFile } from "../recovery/storage.js";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, createReadStream, promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import { backup, DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { containsPath, getCanonicalPath, pathExists, PATH_WALK_LIMITS, PathResourceLimitError } from "../fs/paths.js";
+import {
+  containsPath, getCanonicalPath, hashBoundedFile, pathExists, PATH_WALK_LIMITS, PathResourceLimitError,
+  sqliteFileParts, withSqliteSidecars
+} from "../fs/paths.js";
 import { createTemporaryDirectory, discardTemporary } from "../fs/temporary.js";
 import type { TrashFn } from "../cleaners/clean.js";
 import { PreflightChangeError, type DeletionError, type DeletionFailureDetails } from "./types.js";
 import { claimPaths, snapshotClaimIdentity } from "../fs/claims.js";
 import { metadataByteLimit } from "./metadata-json.js";
+import { checkpointWal } from "./sqlite.js";
 
 type MetadataKind = "sqlite" | "json" | "jsonl";
 
@@ -18,6 +22,7 @@ interface MetadataEntry {
   path: string;
   canonicalPath: string;
   kind: MetadataKind;
+  rollout?: boolean;
   identity?: {
     device: number;
     inode: number;
@@ -45,16 +50,14 @@ export interface MetadataInventory {
 interface RecoveryBackup {
   directory: string;
   manifestPath: string;
+  files: string[];
 }
 
-const sqliteSidecar = /\.(?:sqlite|db)-(?:wal|shm|journal)$/i;
-const sqliteSharedMemory = /\.(?:sqlite|db)-shm$/i;
-const sqliteWriteAheadLog = /\.(?:sqlite|db)-wal$/i;
+export { withSqliteSidecars };
 
-export function withSqliteSidecars(files: string[]): string[] {
-  return files.flatMap((file) => /\.(?:sqlite|db)$/i.test(file)
-    ? [file, `${file}-wal`, `${file}-shm`, `${file}-journal`]
-    : [file]);
+// 對話檔異動必須重新確認，只有一般索引的預檢變動可由 CLI 自動重試。
+function sourceChange(message: string, rollout?: boolean): Error {
+  return rollout ? new Error(message) : new PreflightChangeError(message);
 }
 
 export async function createMetadataInventory(
@@ -110,6 +113,7 @@ export async function createMetadataInventory(
       throw new Error(`Refusing metadata that resolves outside the provider root: ${file}`);
     }
     const kind = metadataKind(file);
+    const rollout = kind === "jsonl" && options.snapshotJsonl?.has(file);
     let identity: MetadataEntry["identity"];
     let digest: string | undefined;
     try {
@@ -118,7 +122,7 @@ export async function createMetadataInventory(
         throw new Error(`Refusing symbolic link metadata: ${file}`);
       }
       if (!stat.isFile()) throw new Error(`Metadata must be a regular file: ${file}`);
-      if (kind === "jsonl" && options.snapshotJsonl?.has(file)) {
+      if (rollout) {
         snapshotBytes += stat.size;
         if (snapshotBytes > PATH_WALK_LIMITS.bytes) throw new PathResourceLimitError(file);
       } else if (kind !== "sqlite" && stat.size > metadataByteLimit) {
@@ -134,13 +138,16 @@ export async function createMetadataInventory(
         nlink: stat.nlink
       };
       await fs.access(file, constants.R_OK | constants.W_OK);
-      if (!(options.liveSqlite && kind === "sqlite")) {
-        digest = await hashFile(file, kind === "jsonl" ? stat.size : undefined);
+      // 有主檔時 SHM 可在副本重建。唯讀協調資料持續變動，不以其內容判斷快照是否失效。
+      const rebuild = canRebuildShm({ entries, allowShmBookkeeping: options.allowShmBookkeeping }, { path: file });
+      if (!rebuild && !(options.liveSqlite && kind === "sqlite")) {
+        digest = await hashFile(file, identity, rollout);
       }
     } catch (error) {
       if (!isMissing(error)) throw error;
+      if (identity || rollout) throw sourceChange(`Metadata disappeared during inventory; rescan: ${file}`, rollout);
     }
-    entries.push({ path: file, canonicalPath, kind, identity, digest });
+    entries.push({ path: file, canonicalPath, kind, identity, digest, ...(rollout ? { rollout } : {}) });
   }
   return {
     trustedRoot: normalizedTrustedRoot,
@@ -195,30 +202,40 @@ export async function assertMetadataTargetUnchanged(
   for (const target of related) await assertEntryUnchanged(inventory, target);
 }
 
+// 只檢查實際要改寫的來源與同組 SQLite 附屬檔，唯讀參照資料可在其他磁碟區。
+async function checkRewriteStorage(inventory: MetadataInventory, changed: string[]): Promise<void> {
+  if (!changed.length) return;
+  const paths = new Set(withSqliteSidecars(changed));
+  await assertClaimFilesystem(inventory.trustedRoot, inventory.entries.filter((entry) => paths.has(entry.path)));
+}
+
 export async function rehearseMetadata(
   inventory: MetadataInventory,
   exercise: (copies: Map<string, string>) => Promise<void>
 ): Promise<string[]> {
+  assertOperationActive();
   await assertMetadataInventoryUnchanged(inventory);
+  // 沒有可改寫的來源時不建立空暫存目錄。必要的資料庫由呼叫端先確認。
+  if (!inventory.entries.some((entry) => entry.identity)) return [];
   const directory = await createTemporaryDirectory(path.join(tmpdir(), "ai-cleaner-preflight-"));
-  await fs.chmod(directory, 0o700);
   try {
     const copies = await copyMetadataInventory(inventory, directory);
     await checkpointMetadataCopies(inventory, copies);
     const before = new Map<string, string | undefined>();
     for (const [original, copy] of copies) {
-      if (sqliteSidecar.test(original)) continue;
+      if (sqliteFileParts(original)?.suffix) continue;
       before.set(original, await pathExists(copy) ? await hashFile(copy) : undefined);
     }
     await exercise(copies);
     const changed: string[] = [];
     await checkpointMetadataCopies(inventory, copies);
     for (const [original, copy] of copies) {
-      if (sqliteSidecar.test(original)) continue;
+      if (sqliteFileParts(original)?.suffix) continue;
       const after = await pathExists(copy) ? await hashFile(copy) : undefined;
       if (before.get(original) !== after) changed.push(original);
     }
     await assertMetadataInventoryUnchanged(inventory);
+    await checkRewriteStorage(inventory, changed);
     return changed;
   } finally {
     await discardTemporary([directory]);
@@ -231,49 +248,54 @@ async function copyMetadataInventory(
   sources?: Map<string, string>
 ): Promise<Map<string, string>> {
   const copies = new Map<string, string>();
-  for (const entry of inventory.entries.filter((entry) => !sqliteSidecar.test(entry.path))) {
-    copies.set(entry.path, path.join(directory, `${String(copies.size).padStart(3, "0")}-${path.basename(entry.path)}`));
+  const sidecars = new Map<string, string>();
+  for (const { path: file } of inventory.entries) {
+    const parts = sqliteFileParts(file);
+    if (parts?.suffix) sidecars.set(file, parts.base);
+    else copies.set(file, path.join(directory, `${String(copies.size).padStart(3, "0")}-${path.basename(file)}`));
   }
-  for (const entry of inventory.entries.filter((entry) => sqliteSidecar.test(entry.path))) {
-    const base = entry.path.replace(/-(?:wal|shm|journal)$/i, "");
+  for (const [file, base] of sidecars) {
     const target = copies.get(base);
-    if (!target) throw new Error(`SQLite sidecar is missing its database inventory: ${entry.path}`);
-    copies.set(entry.path, `${target}${entry.path.slice(base.length)}`);
+    if (!target) throw new Error(`SQLite sidecar is missing its database inventory: ${file}`);
+    copies.set(file, target + file.slice(base.length));
   }
   for (const entry of inventory.entries) {
     if (!entry.identity) continue;
     // WAL-index 可由私有 DB 與 WAL 重建，不複製會被唯讀連線更新的鎖定狀態。
     if (canRebuildShm(inventory, entry)) continue;
     const source = sources?.get(entry.path) ?? entry.path;
-    const input = await fs.open(source, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const input = await fs.open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const initial = await input.stat();
       const expected = entry.identity;
-      if (!initial.isFile() || initial.dev !== expected.device || initial.ino !== expected.inode ||
-        initial.nlink !== expected.nlink || initial.size !== expected.sizeBytes || initial.mtimeMs !== expected.modifiedMs) {
+      const structural = !initial.isFile() || initial.dev !== expected.device || initial.nlink !== expected.nlink ||
+        (initial.ino === expected.inode && initial.mode !== expected.mode);
+      if (structural || initial.ino !== expected.inode || initial.size !== expected.sizeBytes || initial.mtimeMs !== expected.modifiedMs) {
         const message = `Metadata changed while preparing a private copy: ${entry.path}`;
-        // 僅同裝置一般檔案的內容或 inode 變動可重試；連結數、型別與裝置變動維持一般錯誤。
-        throw initial.isFile() && initial.dev === expected.device && initial.nlink === expected.nlink
-          ? new PreflightChangeError(message) : new Error(message);
+        throw structural ? new Error(message) : new PreflightChangeError(message);
       }
       const output = await fs.open(copies.get(entry.path)!, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-      const digest = createHash("sha256");
+      const digest = entry.digest === undefined ? undefined : createHash("sha256");
+      let remaining = initial.size;
       try {
         const chunk = Buffer.alloc(64 * 1024);
-        while (true) {
-          const { bytesRead } = await input.read(chunk, 0, chunk.length, null);
+        // 持續附加的 WAL 或索引不得擴大預覽時同意複製的範圍。
+        while (remaining > 0) {
+          const { bytesRead } = await input.read(chunk, 0, Math.min(remaining, chunk.length), null);
           if (!bytesRead) break;
+          remaining -= bytesRead;
           const bytes = chunk.subarray(0, bytesRead);
-          digest.update(bytes);
+          digest?.update(bytes);
           await output.writeFile(bytes);
         }
         await output.sync();
       } finally { await output.close(); }
       const final = await input.stat();
-      if (final.size !== initial.size || final.mtimeMs !== initial.mtimeMs || final.nlink !== initial.nlink ||
-        (entry.digest !== undefined && digest.digest("hex") !== entry.digest)) {
+      const attributesChanged = final.nlink !== initial.nlink || final.mode !== initial.mode;
+      if (remaining !== 0 || final.size !== initial.size || final.mtimeMs !== initial.mtimeMs || attributesChanged ||
+        (digest && digest.digest("hex") !== entry.digest)) {
         const message = `Metadata contents changed while preparing a private copy: ${entry.path}`;
-        throw final.nlink === initial.nlink ? new PreflightChangeError(message) : new Error(message);
+        throw attributesChanged ? new Error(message) : new PreflightChangeError(message);
       }
     } finally { await input.close(); }
   }
@@ -282,12 +304,11 @@ async function copyMetadataInventory(
 
 async function checkpointMetadataCopies(inventory: MetadataInventory, copies: Map<string, string>): Promise<void> {
   for (const entry of inventory.entries) {
-    if (entry.kind !== "sqlite" || sqliteSidecar.test(entry.path) || !entry.identity) continue;
+    if (entry.kind !== "sqlite" || sqliteFileParts(entry.path)?.suffix || !entry.identity) continue;
     const file = copies.get(entry.path)!;
     const database = new DatabaseSync(file);
     try {
-      const checkpoint = database.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
-      if (checkpoint && checkpoint.busy !== 0) throw new Error("Private metadata WAL could not be checkpointed.");
+      checkpointWal(database, "Private metadata WAL could not be checkpointed.");
     } finally { database.close(); }
   }
 }
@@ -300,7 +321,11 @@ export async function writeStagedMetadata(
   publishing: () => void
 ): Promise<() => Promise<void>> {
   await assertMetadataInventoryUnchanged(inventory);
-  const claim = await claimPaths(home, inventory.entries.map((entry) => ({ path: entry.path, identity: entry.identity })),
+  // 跨檔驗證仍需完整副本，只有已備份的群組可以替換。保留原生層對缺檔的檢查。
+  const selected = new Set(withSqliteSidecars(recovery.files));
+  const retained = { ...inventory, entries: inventory.entries.filter((entry) => !selected.has(entry.path)) };
+  const targets = inventory.entries.filter((entry) => !entry.identity || selected.has(entry.path));
+  const claim = await claimPaths(home, targets.map((entry) => ({ path: entry.path, identity: entry.identity })),
     { directory: recovery.directory });
   let publishStarted = false;
   try {
@@ -308,23 +333,31 @@ export async function writeStagedMetadata(
     await fs.mkdir(directory, { mode: 0o700 });
     const copies = await copyMetadataInventory(inventory, directory, claim.files);
     await checkpointMetadataCopies(inventory, copies);
-    const mapped = await createMetadataInventory([...copies.values()].filter((file) => !sqliteSidecar.test(file)), directory,
-      await getCanonicalPath(home));
+    const mainFiles = [...copies.values()].filter((file) => !sqliteFileParts(file)?.suffix);
+    const mapped = await createMetadataInventory(mainFiles, directory, await getCanonicalPath(home));
     mapped.privateCopies = true;
     await write(copies, mapped);
     await checkpointMetadataCopies(inventory, copies);
-    const completed = await createMetadataInventory([...copies.values()].filter((file) => !sqliteSidecar.test(file)), directory,
-      await getCanonicalPath(home));
+    const completed = await createMetadataInventory(mainFiles, directory, await getCanonicalPath(home));
+    const before = new Map(mapped.entries.map((entry) => [entry.path, entry.digest]));
+    const after = new Map(completed.entries.map((entry) => [entry.path, entry]));
     const published: MetadataInventory = { ...inventory, liveSqlite: false, privateCopies: false,
       entries: inventory.entries.map((entry) => {
-        const copy = completed.entries.find((candidate) => candidate.path === copies.get(entry.path));
+        const copy = after.get(copies.get(entry.path)!);
         if (!copy) throw new Error(`Published metadata mapping is incomplete: ${entry.path}`);
+        if (!selected.has(entry.path)) {
+          if (!sqliteFileParts(entry.path)?.suffix && before.get(copy.path) !== copy.digest) {
+            throw new Error(`Metadata changes exceeded the preview; refresh the list: ${entry.path}`);
+          }
+          return entry;
+        }
         return { ...entry, identity: copy.identity, digest: copy.digest };
       }) };
     const replacements = new Map<string, string>();
     for (const [original, copy] of copies) {
-      if (await pathExists(copy)) replacements.set(original, copy);
+      if (selected.has(original) && await pathExists(copy)) replacements.set(original, copy);
     }
+    await assertMetadataInventoryUnchanged(retained);
     publishStarted = true;
     publishing();
     await claim.publish(replacements);
@@ -351,12 +384,16 @@ export async function withPrivateReadDatabase<T>(
   const target = containsPath(path.resolve(providerRoot), path.resolve(file))
     ? path.resolve(root, path.relative(providerRoot, file)) : path.resolve(file);
   const inventory = await createMetadataInventory([target], root, trusted, { allowShmBookkeeping: true });
+  if (!inventory.entries.some((entry) => entry.path === target && entry.identity)) {
+    throw new Error(`SQLite database not found for private inspection: ${target}`);
+  }
   let result!: T;
-  await rehearseMetadata(inventory, async (copies) => {
+  const changes = await rehearseMetadata(inventory, async (copies) => {
     const database = new DatabaseSync(copies.get(target)!, { readOnly: true });
     try { result = await read(database); }
     finally { database.close(); }
   });
+  if (changes.length) throw new PreflightChangeError(`Private SQLite copy changed during inspection; rescan: ${target}`);
   return result;
 }
 
@@ -367,11 +404,15 @@ export async function createRecoveryBackup(
   providerId: string,
   conversationIds: string[]
 ): Promise<RecoveryBackup | undefined> {
-  const selected = [...new Set(files)].filter((file) =>
-    inventory.entries.some((entry) => entry.path === file && entry.identity && !sqliteSidecar.test(entry.path))
-  );
+  const selected = [...new Set(files)];
   if (selected.length === 0) return undefined;
+  const available = new Map(inventory.entries.filter((entry) => entry.identity && !sqliteFileParts(entry.path)?.suffix)
+    .map((entry) => [entry.path, entry]));
+  if (selected.some((file) => !available.has(file))) {
+    throw new Error("A backup source is missing or outside the approved metadata inventory; rescan.");
+  }
   await assertMetadataInventoryUnchanged(inventory);
+  await checkRewriteStorage(inventory, selected);
 
   const recoveryRoot = path.join(path.resolve(home), ".ai-cli-cleaner", "recovery");
   const cleanerRoot = path.dirname(recoveryRoot);
@@ -385,11 +426,13 @@ export async function createRecoveryBackup(
   try {
     staging = await createTemporaryDirectory(path.join(tmpdir(), "ai-cleaner-recovery-copy-"));
     await fs.chmod(staging, 0o700);
-    const copies = await copyMetadataInventory(inventory, staging);
+    const group = new Set(withSqliteSidecars(selected));
+    const copies = await copyMetadataInventory({
+      ...inventory, entries: inventory.entries.filter((entry) => group.has(entry.path))
+    }, staging);
     const backupEntries: Array<{ originalPath: string; backupPath: string; kind: MetadataKind; sha256: string }> = [];
     for (const [index, originalPath] of selected.entries()) {
-      const entry = inventory.entries.find((candidate) => candidate.path === originalPath);
-      if (!entry?.identity) continue;
+      const entry = available.get(originalPath)!;
       const backupPath = path.join(directory, `${String(index + 1).padStart(3, "0")}-${path.basename(originalPath)}`);
       if (entry.kind === "sqlite") {
         const source = new DatabaseSync(copies.get(originalPath)!, { readOnly: true });
@@ -435,7 +478,7 @@ export async function createRecoveryBackup(
     await syncDirectory(directory);
     await recordMetadata({ providerId, paths: files, stage: "backed-up", recoveryPath: directory,
       manifestSha256: sha256(await readPrivateFile(home, manifestPath)) });
-    return { directory, manifestPath };
+    return { directory, manifestPath, files: selected };
   } catch (error) {
     throw attachMetadataFailure(error, { metadataChanged: false, recoveryPath: directory });
   } finally {
@@ -467,19 +510,31 @@ export function attachMetadataFailure(
   return annotated;
 }
 
-async function hashFile(file: string, expectedBytes?: number): Promise<string> {
-  const hash = createHash("sha256");
-  // end 包含結尾位置，多讀一個位元組即可偵測增長，避免追著持續寫入的檔案讀取。
-  const stream = createReadStream(file, { end: expectedBytes });
-  for await (const chunk of stream) hash.update(chunk as Buffer);
-  if (expectedBytes !== undefined && stream.bytesRead !== expectedBytes) {
-    throw new PreflightChangeError(`Metadata size changed during hashing; rescan: ${file}`);
-  }
-  return hash.digest("hex");
+async function hashFile(file: string, expected?: MetadataEntry["identity"], rollout?: boolean): Promise<string> {
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || (expected && (stat.dev !== expected.device || stat.nlink !== expected.nlink ||
+      (stat.ino === expected.inode && stat.mode !== expected.mode)))) {
+      throw new Error(`Metadata identity or permissions changed during hashing; rescan: ${file}`);
+    }
+    if (expected && stat.ino !== expected.inode) {
+      throw sourceChange(`Metadata identity changed during hashing; rescan: ${file}`, rollout);
+    }
+    if (expected && stat.size !== expected.sizeBytes) {
+      throw sourceChange(`Metadata size changed during hashing; rescan: ${file}`, rollout);
+    }
+    if (expected && stat.mtimeMs !== expected.modifiedMs) {
+      throw sourceChange(`Metadata changed during hashing; rescan: ${file}`, rollout);
+    }
+    const digest = await hashBoundedFile(handle, file, stat);
+    if (!digest) throw sourceChange(`Metadata changed during hashing; rescan: ${file}`, rollout);
+    return digest;
+  } finally { await handle.close(); }
 }
 
 function metadataKind(file: string): MetadataKind {
-  if (/\.(?:sqlite|db)(?:-(?:wal|shm|journal))?$/i.test(file)) return "sqlite";
+  if (sqliteFileParts(file)) return "sqlite";
   if (/\.jsonl$/i.test(file)) return "jsonl";
   if (/\.json(?:\.bak)?$/i.test(file)) return "json";
   throw new Error(`Unsupported metadata file format: ${file}`);
@@ -543,11 +598,16 @@ async function assertEntryUnchanged(
       (entry.identity && stat.nlink !== entry.identity.nlink))) {
     throw new Error(`SQLite metadata link count changed or is hard-linked; rescan: ${entry.path}`);
   }
+  if (entry.identity && stat?.isFile() && (stat.nlink !== entry.identity.nlink ||
+    (stat.dev === entry.identity.device && stat.ino === entry.identity.inode && stat.mode !== entry.identity.mode))) {
+    if (canRebuildShm(inventory, entry)) throw new Error(`SQLite SHM identity changed after preflight; rescan: ${entry.path}`);
+    throw new Error(`Metadata permissions or link count changed after preflight; rescan: ${entry.path}`);
+  }
   if (inventory.liveSqlite && entry.kind === "sqlite") {
     if (stat && (stat.isSymbolicLink() || !stat.isFile())) {
       throw new Error(`Metadata changed after preflight; rescan: ${entry.path}`);
     }
-    if (!sqliteSidecar.test(entry.path)) {
+    if (!sqliteFileParts(entry.path)?.suffix) {
       if (Boolean(entry.identity) !== Boolean(stat) ||
         (entry.identity && stat && (stat.dev !== entry.identity.device || stat.ino !== entry.identity.inode))) {
         const message = `SQLite database identity changed; rescan: ${entry.path}`;
@@ -573,7 +633,7 @@ async function assertEntryUnchanged(
     return;
   }
   // 唯讀連線可重建 SHM，但仍拒絕符號連結與非一般檔案。
-  if ((inventory.liveSqlite || inventory.privateCopies) && sqliteSharedMemory.test(entry.path)) {
+  if ((inventory.liveSqlite || inventory.privateCopies) && sqliteFileParts(entry.path)?.suffix === "-shm") {
     if (stat && (stat.isSymbolicLink() || !stat.isFile())) {
       throw new Error(`Metadata changed after preflight; rescan: ${entry.path}`);
     }
@@ -581,13 +641,13 @@ async function assertEntryUnchanged(
   }
   // 唯讀連線可能新增空 WAL；已有提交內容的 WAL 仍須完整驗證。
   if ((inventory.liveSqlite || inventory.privateCopies) && !entry.identity && stat?.isFile() && stat.size === 0 &&
-    sqliteWriteAheadLog.test(entry.path)) return;
+    sqliteFileParts(entry.path)?.suffix === "-wal") return;
   if (!entry.identity && stat) {
     const message = `Metadata appeared after preflight; rescan: ${entry.path}`;
-    throw stat.isFile() ? new PreflightChangeError(message) : new Error(message);
+    throw stat.isFile() ? sourceChange(message, entry.rollout) : new Error(message);
   }
   if (entry.identity && !stat) {
-    throw new PreflightChangeError(`Metadata disappeared after preflight; rescan: ${entry.path}`);
+    throw sourceChange(`Metadata disappeared after preflight; rescan: ${entry.path}`, entry.rollout);
   }
   if (entry.identity && stat) {
     const changed = stat.isSymbolicLink() || !stat.isFile() ||
@@ -596,20 +656,22 @@ async function assertEntryUnchanged(
     if (changed) {
       const message = `Metadata changed after preflight; rescan: ${entry.path}`;
       throw stat.isSymbolicLink() || !stat.isFile() || stat.dev !== entry.identity.device
-        ? new Error(message) : new PreflightChangeError(message);
+        ? new Error(message) : sourceChange(message, entry.rollout);
     }
-    const expectedBytes = entry.kind === "jsonl" ? entry.identity.sizeBytes : undefined;
-    if (entry.digest !== undefined && await hashFile(entry.path, expectedBytes) !== entry.digest) {
-      throw new PreflightChangeError(`Metadata contents changed after preflight; rescan: ${entry.path}`);
+    if (entry.digest !== undefined && await hashFile(entry.path, entry.identity, entry.rollout) !== entry.digest) {
+      throw sourceChange(`Metadata contents changed after preflight; rescan: ${entry.path}`, entry.rollout);
     }
   }
 }
 
-function canRebuildShm(inventory: MetadataInventory, entry: MetadataEntry): boolean {
-  return inventory.allowShmBookkeeping === true && sqliteSharedMemory.test(entry.path) &&
-    inventory.entries.some((candidate) => candidate.path === entry.path.slice(0, -4) && candidate.identity);
+function canRebuildShm(
+  inventory: Pick<MetadataInventory, "entries" | "allowShmBookkeeping">,
+  entry: Pick<MetadataEntry, "path">
+): boolean {
+  if (!inventory.allowShmBookkeeping) return false;
+  const parts = sqliteFileParts(entry.path);
+  return parts?.suffix === "-shm" && inventory.entries.some((candidate) => candidate.path === parts.base && candidate.identity);
 }
-
 
 function isMissing(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";

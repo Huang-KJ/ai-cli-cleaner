@@ -38,6 +38,14 @@ interface MetadataPlanOptions {
 export function createMetadataPlan(options: MetadataPlanOptions): MetadataPlan {
   let recovery: Awaited<ReturnType<typeof createRecoveryBackup>>;
   const validate = () => assertMetadataInventoryUnchanged(options.inventory);
+  // 一個計畫只持有一份復原備份，重疊的呼叫不能共用或覆寫它。
+  let busy = false;
+  async function exclusive<T>(step: () => Promise<T>): Promise<T> {
+    if (busy) throw new Error("A metadata plan step is already in progress.");
+    busy = true;
+    try { return await step(); }
+    finally { busy = false; }
+  }
   const prepareRecovery = async (): Promise<void> => {
     try {
       if (options.previewOnly) throw new Error("A preview plan cannot create deletion backups.");
@@ -77,8 +85,8 @@ export function createMetadataPlan(options: MetadataPlanOptions): MetadataPlan {
   return {
     get recoveryPath() { return recovery?.directory; },
     validate,
-    prepareRecovery,
-    execute: async (trash) => {
+    prepareRecovery: () => exclusive(prepareRecovery),
+    execute: (trash) => exclusive(async () => {
       let metadataChanged = false;
       let writingStarted = false;
       try {
@@ -115,6 +123,6 @@ export function createMetadataPlan(options: MetadataPlanOptions): MetadataPlan {
         }
         throw failure;
       }
-    }
+    })
   };
 }

@@ -1,8 +1,9 @@
-import { homedir } from "node:os";
-import { getManifests } from "./manifests.js";
-import { cleanEntries, validateEntries, type OpenFileCheckFn, type TrashFn } from "./clean.js";
+import os, { homedir } from "node:os";
+import { assertDefaultDataRoots, getManifests } from "./manifests.js";
+import { cleanEntries, cleanupError, validateEntries, type OpenFileCheckFn, type TrashFn } from "./clean.js";
 import type { ProviderId, ScanEntry } from "./types.js";
 import { scanManifests } from "../fs/scan.js";
+import { assertClaimFilesystem } from "../recovery/storage.js";
 import { codexConversationMetadataPaths, prepareCodexConversationMetadata } from "../conversations/codex-metadata.js";
 import { assertKnownCodexDatabases } from "../conversations/codex-paths.js";
 import { attachMetadataFailure } from "../conversations/metadata-safety.js";
@@ -12,6 +13,7 @@ import { prepareClaudeDesktop } from "../conversations/claude-desktop.js";
 export interface CleanPlan {
   entries: ScanEntry[];
   operations: string[];
+  updatesByProvider?: Partial<Record<ProviderId, number>>;
   execute: () => Promise<{
     deleted: ScanEntry[];
     failures: { providerId: ProviderId; message: string; recoveryPath?: string }[];
@@ -31,7 +33,10 @@ export async function prepareClean(
     ? await prepareCodexConversationMetadata(home, options.trash, memoryOptions)
     : undefined;
   if (metadata) await assertKnownCodexDatabases(home);
-  const claude = targets.includes("claude") ? await prepareClaudeDesktop(home) : undefined;
+  // Linux 只清理 CLI，仍須檢查自訂資料根目錄。
+  const claude = targets.includes("claude") && os.platform() === "darwin"
+    ? await prepareClaudeDesktop(home) : undefined;
+  if (targets.includes("claude") && !claude) assertDefaultDataRoots(["claude"], process.env, home);
   // 預檢只操作私有副本；搬移清單仍依來源當下的資料庫及 sidecar 建立。
   const scanned = await scanManifests(manifests, { home });
   const errors = scanned.filter((entry) => entry.error);
@@ -39,6 +44,7 @@ export async function prepareClean(
   const retainedPaths = new Set(openCode?.retainDatabase ? openCode.paths : []);
   const baseEntries = scanned.filter((entry) => entry.exists && !retainedPaths.has(entry.path));
   const entries = [...baseEntries, ...(claude?.entries ?? [])];
+  await assertClaimFilesystem(home, entries);
   const guardPaths = [...new Set([
     ...entries.map((entry) => entry.path),
     ...(metadata ? codexConversationMetadataPaths(home, memoryOptions) : []),
@@ -50,7 +56,7 @@ export async function prepareClean(
     const check = await options.checkOpenPaths(guardPaths);
     if (!check.supported) throw new Error(`Cannot check open-file status; ensure ${openFileTool()} and close the relevant agents, then retry.`);
     if (check.openPaths.length) throw new Error(
-      `Quit the relevant agents completely, or add --force-stop to stop the selected agents before cleanup. Open files: ${check.openPaths.join(", ")}`
+      `Quit the relevant agents completely, or add --force-stop for cleanup only. A dry run never stops agents. Close the files before previewing again. Open files: ${check.openPaths.join(", ")}`
     );
   };
   await checkClosed();
@@ -59,6 +65,7 @@ export async function prepareClean(
   return {
     entries,
     operations: [...(metadata?.operations ?? []), ...(openCode?.operations ?? [])],
+    updatesByProvider: { codex: metadata?.operations.length ?? 0, opencode: openCode?.operations.length ?? 0 },
     execute: async () => {
       if (executed) throw new Error("This deletion plan has already been executed; refresh the list.");
       executed = true;
@@ -82,6 +89,7 @@ export async function prepareClean(
         throw new Error("Cleanup data was added or removed after preview; refresh the list.");
       }
       await validateEntries(entries);
+      await assertClaimFilesystem(home, entries);
       await metadata?.prepareRecovery();
       if (openCode?.retainDatabase) await openCode.prepareRecovery();
       await openCode?.validate();
@@ -97,12 +105,8 @@ export async function prepareClean(
             checkOpenPaths: options.checkOpenPaths
           });
           deleted.push(...result.deleted);
-          if (result.failures.length || result.scanErrors.length) {
-            throw new Error([
-              ...result.failures.map((failure) => failure.error.message),
-              ...result.scanErrors.map((entry) => entry.error?.message)
-            ].filter(Boolean).join("\n"));
-          }
+          const failure = cleanupError(result, "bulk");
+          if (failure) throw failure;
           if (manifest.id === "codex" && metadata) {
             const current = await options.checkOpenPaths(metadata.paths);
             if (!current.supported || current.openPaths.length) throw new Error("Codex indexes are open or their open-file status cannot be checked; updates stopped.");
@@ -127,10 +131,8 @@ export async function prepareClean(
               }
             });
             deleted.push(...desktop.deleted);
-            if (desktop.failures.length || desktop.scanErrors.length) {
-              throw new Error([...desktop.failures.map((failure) => failure.error.message),
-                ...desktop.scanErrors.map((entry) => entry.error?.message)].filter(Boolean).join("\n"));
-            }
+            const desktopFailure = cleanupError(desktop, "bulk");
+            if (desktopFailure) throw desktopFailure;
             await claude.assertComplete();
           }
           // 成功必須以實際路徑消失為準，避免 helper 無動作卻回報完成。

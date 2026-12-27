@@ -49,9 +49,13 @@ describe("Antigravity scan and clean", () => {
       await writeFile(path.join(root, name), "summary");
     }
     const kept = new Map([
-      ["installation_id", "id"], ["antigravity_state.pbtxt", "state"], [path.join("knowledge", "knowledge.lock"), ""],
-      [path.join("bin", "agy"), "runtime"], [path.join("log", "cli-20261021.log"), "log"], [path.join("crashes", "report"), "crash"]
-    ].map(([name, contents]) => [path.join(root, name), contents]));
+      [path.join(root, "installation_id"), "id"],
+      [path.join(root, "antigravity_state.pbtxt"), "state"],
+      [path.join(root, "knowledge", "knowledge.lock"), ""],
+      [path.join(root, "bin", "agy"), "runtime"],
+      [path.join(root, "log", "cli-20261021.log"), "log"],
+      [path.join(root, "crashes", "report"), "crash"]
+    ]);
     for (const [file, contents] of kept) {
       await mkdir(path.dirname(file), { recursive: true });
       await writeFile(file, contents);

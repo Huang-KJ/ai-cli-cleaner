@@ -1,8 +1,22 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { rename, symlink, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
+import { describe, expect, it, vi } from "vitest";
 
-const { draftReleaseCommands, assertReleaseCommit } = await import(new URL("../scripts/draft-release.mjs", import.meta.url).href) as {
+const { draftReleaseCommands, assertReleaseCommit, draftSnapshot, prepareDraft, readReleaseFiles } = await import(new URL("../scripts/draft-release.mjs", import.meta.url).href) as {
+  readReleaseFiles: (filename: string, directory: string) => {
+    archive: Buffer; checksums: Buffer; assertUnchanged: () => void;
+  };
   draftReleaseCommands: (pages: unknown, pkg: unknown, lock: unknown, tag: string | undefined, repository: string, commit: string) => string[][];
   assertReleaseCommit: (tag: string, commit: string, head: string, reference: unknown, readTag: (sha: string) => unknown) => void;
+  draftSnapshot: (pages: unknown, release: { filename: string; prerelease: boolean }, tag: string,
+    archive: Buffer, checksums: Buffer) => unknown;
+  prepareDraft: (options: {
+    pkg: unknown; lock: unknown; tag: string; repository: string; commit: string;
+    readHead: () => string; run: (args: string[]) => string; archive: Buffer; checksums: Buffer;
+  }) => unknown;
 };
 const repository = "Huang-KJ/ai-cli-cleaner";
 const commit = "a".repeat(40);
@@ -31,7 +45,7 @@ describe("unpublished GitHub release channel contract", () => {
     expect(commands[0]).toContain("release/ai-cli-cleaner-1.2.3-beta.1+build.01.tgz");
   });
 
-  it.each([false, true])("updates a matching unpublished channel (%s) after the first API page", (prerelease) => {
+  it.each([false, true])("requests the current commit for a matching draft with a different target (%s)", (prerelease) => {
     const item = existing(prerelease);
     const commands = plan(prerelease ? "1.2.3-beta.1" : "1.2.3", [[{ tag_name: "v0.1.0" }], [item]]);
     expect(commands).toHaveLength(2);
@@ -64,6 +78,114 @@ describe("unpublished GitHub release channel contract", () => {
     expect(() => draftReleaseCommands([[]], pkg, lock, "v9.0.0", repository, commit)).toThrow("release tag");
     expect(() => draftReleaseCommands([[]], pkg, lock, undefined, repository, commit)).toThrow("repository/tag/commit");
     expect(() => draftReleaseCommands([[]], pkg, lock, "v1.2.3", repository, "main")).toThrow("repository/tag/commit");
+  });
+});
+
+describe("draft handoff after upload", () => {
+  const archive = Buffer.from("synthetic archive");
+  const filename = "ai-cli-cleaner-1.2.3-beta.1.tgz";
+  const checksums = Buffer.from(`${createHash("sha256").update(archive).digest("hex")}  ${filename}\n`);
+  const asset = (id: number, name: string, bytes: Buffer) => ({
+    id, name, state: "uploaded", size: bytes.length, digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`
+  });
+  const draft = { ...existing(true), assets: [asset(8, filename, archive), asset(9, "SHA256SUMS", checksums)] };
+  const snapshot = (item: unknown) => draftSnapshot([[item]], { filename, prerelease: true }, draft.tag_name, archive, checksums);
+
+  it.each([filename, "SHA256SUMS"])("rechecks bytes, type and size before using %s", async (changed) => {
+    const directory = await fixtureTemp(path.join(tmpdir(), "cleaner-release-"));
+    try {
+      await writeFile(path.join(directory, filename), archive);
+      await writeFile(path.join(directory, "SHA256SUMS"), checksums);
+      const file = path.join(directory, changed);
+      const initial = readReleaseFiles(filename, directory);
+      expect(initial.archive).toEqual(archive);
+      expect(initial.checksums).toEqual(checksums);
+      expect(() => initial.assertUnchanged()).not.toThrow();
+      const bytes = changed === filename ? archive : checksums;
+      await writeFile(file, Buffer.alloc(bytes.length, 1));
+      expect(() => initial.assertUnchanged()).toThrow("Release files changed");
+      await truncate(file, changed === filename ? 64 * 1024 * 1024 + 1 : 4097);
+      expect(() => initial.assertUnchanged()).toThrow(/Invalid release artifact/);
+      await writeFile(file, bytes);
+      await rename(file, file + ".old");
+      await symlink(file + ".old", file);
+      expect(() => initial.assertUnchanged()).toThrow(/Invalid release artifact/);
+      expect(() => readReleaseFiles(filename, directory)).toThrow(/Invalid release artifact/);
+    } finally { await fixtureTrash(directory); }
+  });
+
+  it.each([
+    ["different archive", Buffer.from("other bytes"), checksums],
+    ["different filename", archive, Buffer.from(checksums.toString().replace("beta.1", "beta.2"))],
+    ["extra line", archive, Buffer.concat([checksums, Buffer.from("\n")])],
+    ["missing line ending", archive, checksums.subarray(0, -1)]
+  ] as const)("rejects a checksum with %s before making any request", (_, bytes, sums) => {
+    const run = vi.fn((args: string[]) => {
+      if (args[1] === "--paginate") return JSON.stringify([[draft]]);
+      if (args[1]?.includes("git/ref/tags/")) {
+        return JSON.stringify({ ref: `refs/tags/${draft.tag_name}`, object: { type: "commit", sha: commit } });
+      }
+      return "";
+    });
+    const readHead = vi.fn(() => commit);
+    expect(() => prepareDraft({ ...metadata("1.2.3-beta.1"), tag: draft.tag_name, repository,
+      commit, readHead, run, archive: bytes, checksums: sums })).toThrow("does not match SHA256SUMS");
+    expect(run).not.toHaveBeenCalled();
+    expect(readHead).not.toHaveBeenCalled();
+  });
+
+  it("checks HEAD and the remote annotated tag again before replacing assets", () => {
+    const calls: string[] = [];
+    const annotated = "b".repeat(40);
+    const reference = `repos/${repository}/git/ref/tags/${draft.tag_name}`;
+    const lookup = `repos/${repository}/git/tags/${annotated}`;
+    const readHead = () => { calls.push("HEAD"); return commit; };
+    const run = (args: string[]) => {
+      if (args[1] === "--paginate") {
+        calls.push("pages");
+        return JSON.stringify([[draft]]);
+      }
+      if (args[1] === reference) {
+        calls.push("ref");
+        return JSON.stringify({ ref: `refs/tags/${draft.tag_name}`, object: { type: "tag", sha: annotated } });
+      }
+      if (args[1] === lookup) {
+        calls.push("tag");
+        return JSON.stringify({ sha: annotated, object: { type: "commit", sha: commit } });
+      }
+      calls.push(args[0] === "api" ? args[2]! : args[1]!);
+      return "";
+    };
+    expect(prepareDraft({ ...metadata("1.2.3-beta.1"), tag: draft.tag_name, repository,
+      commit, readHead, run, archive, checksums })).toEqual(snapshot(draft));
+    expect(calls).toEqual(["pages", "HEAD", "ref", "tag", "PATCH", "HEAD", "ref", "tag", "pages", "upload", "pages"]);
+  });
+
+  it.each(["replaced", "published", "missing"])("refuses upload when a draft is %s after PATCH", (change) => {
+    const writes: string[] = [];
+    const replacement = change === "replaced" ? { ...draft, id: 43 } : { ...draft, draft: false };
+    const run = (args: string[]) => {
+      if (args[1] === "--paginate") {
+        return JSON.stringify([writes.length ? (change === "missing" ? [] : [replacement]) : [draft]]);
+      }
+      if (args[1]?.includes("git/ref/tags/")) {
+        return JSON.stringify({ ref: `refs/tags/${draft.tag_name}`, object: { type: "commit", sha: commit } });
+      }
+      writes.push(args[0] === "api" ? args[2]! : args[1]!);
+      return "";
+    };
+    expect(() => prepareDraft({ ...metadata("1.2.3-beta.1"), tag: draft.tag_name, repository,
+      commit, readHead: () => commit, run, archive, checksums })).toThrow(/draft/i);
+    expect(writes).toEqual(["PATCH"]);
+  });
+
+  it("records the reported target and both uploaded asset IDs for the prerelease", () => {
+    expect(snapshot(draft)).toEqual({ id: 42, target: draft.target_commitish, archiveId: 8, checksumsId: 9 });
+  });
+
+  it("refuses to hand off an incomplete upload or duplicate asset ID", () => {
+    expect(() => snapshot({ ...draft, assets: [draft.assets[0]] })).toThrow(/draft/i);
+    expect(() => snapshot({ ...draft, assets: [draft.assets[0], { ...draft.assets[1], id: 8 }] })).toThrow(/draft/i);
   });
 });
 

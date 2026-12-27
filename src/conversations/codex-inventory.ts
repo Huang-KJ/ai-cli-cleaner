@@ -1,4 +1,5 @@
 import path from "node:path";
+import { providerRoot } from "../cleaners/roots.js";
 import type { DatabaseSync } from "node:sqlite";
 import { scopeCodexMetadata, type CodexMetadataPaths, type CodexMemoryOptions } from "./codex-paths.js";
 import { toError } from "./metadata-values.js";
@@ -6,6 +7,7 @@ import { validateExactStoragePath } from "./storage-paths.js";
 import { columnNames, quoteIdentifier as quote, tableNames } from "./sqlite.js";
 import { assertConversationId, PreflightChangeError } from "./types.js";
 import { withPrivateReadDatabase } from "./metadata-safety.js";
+import type { ReviewRows } from "./review.js";
 
 export interface CodexTableSchema {
   name: string;
@@ -112,17 +114,48 @@ export function codexRequiredColumns(table: CodexTableSchema): string[] {
 }
 
 export function codexLocalHostSql(host: string): string {
-  return `(${quote(host)} = 'local' OR ${quote(host)} LIKE 'local:%')`;
+  const column = quote(host);
+  // 與 isLocalCodexHost 一致，避免 LIKE 和欄位的 NOCASE 設定將遠端 host 納入。
+  return `(typeof(${column}) = 'text' AND (${column} COLLATE BINARY = 'local' OR substr(${column}, 1, 6) = 'local:'))`;
+}
+
+export function codexScopeSql(table: CodexTableSchema, columns: ReadonlySet<string>): string {
+  const host = table.host && columns.has(table.host) ? ` AND ${codexLocalHostSql(table.host)}` : "";
+  return table.jobKind ? `${host} AND kind = 'memory_stage1'` : host;
 }
 
 export function isLocalCodexHost(host: unknown): boolean {
   return typeof host === "string" && (host === "local" || host.startsWith("local:"));
 }
 
+// 選單和執行預檢使用相同的本機資料範圍，不取無關的產生欄位或大物件。
+export function collectCodexVersions(
+  db: DatabaseSync, key: CodexDatabaseKey, revisions: ReviewRows, selected?: ReadonlySet<string>
+): void {
+  const names = new Set(tableNames(db));
+  for (const table of codexDatabaseSchemas[key].tables) {
+    if (!names.has(table.name) || !table.idColumns.length) continue;
+    const columns = columnNames(db, table.name);
+    const fields = table.name === "threads"
+      ? ["id", "thread_id", "rollout_path", "title", "name", "updated_at", "created_at", "cwd", "workspace"]
+        .filter((field) => columns.has(field))
+      : [...columns];
+    if (!fields.length) continue;
+    const query = db.prepare(`SELECT ${fields.map(quote).join(",")} FROM ${quote(table.name)} NOT INDEXED WHERE 1${codexScopeSql(table, columns)}`);
+    query.setReadBigInts(true);
+    for (const row of query.iterate()) {
+      for (const column of table.idColumns) {
+        const id = row[column];
+        if (typeof id === "string" && (!selected || selected.has(id))) revisions.add(id, key + "." + table.name, row);
+      }
+    }
+  }
+}
+
 export async function readCodexResidualIds(
   home: string,
   paths: CodexMetadataPaths,
-  options: CodexMemoryOptions = {}
+  options: CodexMemoryOptions & { revisions?: ReviewRows; memories?: ReviewRows } = {}
 ): Promise<{
   ids: string[];
   warnings: string[];
@@ -130,7 +163,7 @@ export async function readCodexResidualIds(
   // 所有問題皆為預檢期間的外部變動時為 true，呼叫端可改丟可重試錯誤。
   changedOnly: boolean;
 }> {
-  const root = path.join(home, ".codex");
+  const root = providerRoot(home, "codex");
   const scoped = scopeCodexMetadata(paths, options);
   const ids = new Set<string>();
   const warnings: string[] = [];
@@ -164,13 +197,12 @@ export async function readCodexResidualIds(
             for (const column of required) {
               if (!columns.has(column)) throw new Error(`${table.name} is missing required column ${column}`);
             }
-            const host = table.host && columns.has(table.host) ? table.host : undefined;
+            const scope = codexScopeSql(table, columns);
             for (const column of table.idColumns) {
-              const scope = `${host ? ` AND ${codexLocalHostSql(host)}` : ""}${table.jobKind ? " AND kind = 'memory_stage1'" : ""}`;
               const condition = table.requiredId ? "1" : `${quote(column)} IS NOT NULL`;
               const rows = database.prepare(`SELECT DISTINCT ${quote(column)} AS id FROM ${quote(table.name)} WHERE ${condition}${scope}`);
               rows.setReadBigInts(true);
-              for (const row of rows.all()) {
+              for (const row of rows.iterate()) {
                 try {
                   if (typeof row.id !== "string") throw new Error(`${table.name}.${column} conversation ID must be a string.`);
                   assertConversationId(row.id);
@@ -180,6 +212,8 @@ export async function readCodexResidualIds(
             }
           } catch (error) { addIssue(file, error); }
         }
+        const versions = key === "memoriesDatabase" || key === "memoriesV2Database" ? options.memories : options.revisions;
+        if (versions && !warnings.length) collectCodexVersions(database, key, versions);
       });
     } catch (error) { addIssue(file, error); }
   }

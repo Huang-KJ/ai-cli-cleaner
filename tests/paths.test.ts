@@ -80,6 +80,9 @@ describe("path helpers", () => {
     expect(getSQLiteBasePath("/tmp/state.db.bak")).toBeUndefined();
     expect(getSQLiteBasePath("/tmp/state.db-corrupt-20261015")).toBeUndefined();
     expect(getSQLiteBasePath("/tmp/state.db*")).toBeUndefined();
+    expect(getSQLiteBasePath("/tmp/n*me/state.db")).toBeUndefined();
+    expect(getSQLiteBasePath("/tmp/n\nme/state.db")).toBeUndefined();
+    expect(getSQLiteBasePath("/tmp/state.Db-ShM")).toBe("/tmp/state.Db");
   });
 
   it("falls back when a wildcard parent directory is missing", async () => {

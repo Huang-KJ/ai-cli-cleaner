@@ -50,7 +50,7 @@ describe("recoverable fixture cleanup", () => {
     const root = await makeRoot();
     const retained = `${root}-original`;
     await fs.rename(root, retained);
-    await fs.symlink(homedir(), root);
+    await fs.symlink(await makeRoot(), root);
     await expect(fixtureTrash(root, { recursive: true }))
       .rejects.toThrow("Test fixture root identity changed; refusing to move it.");
     // 復原 fixture 根目錄，讓正常清理保留全部內容。

@@ -3,17 +3,21 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { moveToSystemTrash } from "../dist/fs/trash.js";
-import { snapshotClaimIdentity } from "../dist/fs/claims.js";
-import { usePrivateTemporaryRoot } from "../dist/fs/temporary.js";
 
 if (process.argv.length !== 3 || process.argv[2] !== "--run") {
-  console.error("Run node tests/verify-trash.mjs --run. The test moves only files it creates, verifies their file identity, restores them, then moves its fixture directory to the system Trash.");
+  console.error("Run npm run verify:trash -- --run to rebuild dist and verify synthetic files using the system Trash. The previous build also moves to Trash.");
   process.exit(2);
 }
 assert(["darwin", "linux"].includes(process.platform), "This verification supports macOS and Linux only.");
+// 建置會將舊 dist 移到垃圾桶，必須等使用者明確指定 --run。
+if (process.env.npm_lifecycle_event === "verify:trash") {
+  execFileSync("npm", ["run", "build"], { cwd: new URL("../", import.meta.url), stdio: "inherit" });
+}
+const { moveToSystemTrash } = await import("../dist/fs/trash.js");
+const { snapshotClaimIdentity } = await import("../dist/fs/claims.js");
+const { usePrivateTemporaryRoot } = await import("../dist/fs/temporary.js");
 const linux = process.platform === "linux";
 // Linux 依 FreeDesktop 規格使用 $XDG_DATA_HOME/Trash（僅接受絕對路徑），否則 ~/.local/share/Trash。
 const dataHome = process.env.XDG_DATA_HOME && path.isAbsolute(process.env.XDG_DATA_HOME)
@@ -137,21 +141,23 @@ try {
   report.cases.push({ name: "committed-wal-roundtrip", passed: true });
 
   const partial = path.join(root, `${token}-partial.txt`);
+  const missingMember = path.join(root, `${token}-missing.txt`);
   await fs.writeFile(partial, "partial fixture");
+  await fs.writeFile(missingMember, "second fixture");
   await track(partial);
-  let failed = false;
-  try { await move([partial, path.join(root, `${token}-missing.txt`)]); }
-  catch { failed = true; }
-  assert.equal(failed, true, "A missing member must cause the operation to fail.");
-  const moved = Boolean(await locate(tracked.at(-1)));
-  if (moved) await restore(tracked.slice(-1));
-  else {
-    const stat = await fs.lstat(partial);
-    assert.equal(stat.dev, tracked.at(-1).dev);
-    assert.equal(stat.ino, tracked.at(-1).ino);
-    assert.equal(digest(await fs.readFile(partial)), tracked.at(-1).hash);
-  }
-  report.cases.push({ name: "missing-member-failure", passed: true, validMemberMoved: moved });
+  // 先核准兩個真實物件，再移走第二個，確保測到原生搬移與回復流程。
+  const group = [partial, missingMember];
+  const identities = new Map(group.map((member) => [member, snapshotClaimIdentity(member)]));
+  await fs.rename(missingMember, path.join(root, "moved-before-claim"));
+  assert(!interrupted, "Verification was interrupted.");
+  await assert.rejects(moveToSystemTrash(group, identities), {
+    message: /Source claim failed.*rollback completed/, metadataChanged: false, unconfirmedTrash: false
+  });
+  const restored = await fs.lstat(partial);
+  assert.equal(restored.dev, tracked.at(-1).dev);
+  assert.equal(restored.ino, tracked.at(-1).ino);
+  assert.equal(digest(await fs.readFile(partial)), tracked.at(-1).hash);
+  report.cases.push({ name: "missing-member-failure", passed: true, validMemberMoved: false });
   assert(!interrupted, "Verification was interrupted.");
 } catch (error) {
   errors.push(error);

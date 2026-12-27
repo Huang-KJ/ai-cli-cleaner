@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deleteConversations } from "../src/conversations/delete.js";
+import { discoverConversations } from "../src/conversations/discover.js";
 import { getCodexMetadataPaths } from "../src/conversations/codex-paths.js";
 import type { ConversationRecord } from "../src/conversations/types.js";
 
@@ -289,6 +290,28 @@ describe("Codex selected batch deletion", () => {
       { parent_thread_id: "keep-child", child_thread_id: "parent-longer" }
     ]);
     await expect(fs.readFile(item.conversations[0]!.dataPaths[0]!, "utf8")).resolves.toContain('"parent"');
+  });
+
+  it.each([false, true])("rejects a batch with one missing index-only conversation before moving data; preview=%s", async (dryRun) => {
+    const item = await fixture(1);
+    const index = await fs.readFile(item.paths.sessionIndex, "utf8");
+    await fs.appendFile(item.paths.sessionIndex, '{"id":"missing"}\n');
+    const discovery = await discoverConversations(["codex"], { home: item.home });
+    const missing = discovery.conversations.find(({ id }) => id === "missing")!;
+    const parent = discovery.conversations.find(({ id }) => id === "parent")!;
+    expect(missing.dataPaths).toEqual([]);
+    expect(parent.dataPaths).toHaveLength(1);
+    await fs.writeFile(item.paths.sessionIndex, index);
+    const before = state(item.paths.stateDatabase);
+    const result = await deleteConversations([parent, missing], { ...item.options, dryRun });
+    expect(result.deleted).toEqual([]);
+    expect(result.previewed).toEqual([]);
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures[0]?.error.message).toMatch(/Codex.*missing.*no longer exists.*rescan/);
+    expect(item.calls).toEqual([]);
+    expect(state(item.paths.stateDatabase)).toEqual(before);
+    expect(await fs.readFile(item.paths.sessionIndex, "utf8")).toEqual(index);
+    await expect(fs.lstat(parent.dataPaths[0]!)).resolves.toBeDefined();
   });
 
   it("updates index-only conversations in the shared batch", async () => {

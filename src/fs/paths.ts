@@ -1,4 +1,4 @@
-import { promises as fs, type Dirent, type Stats } from "node:fs";
+import { constants, promises as fs, type Dirent, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -12,8 +12,8 @@ export const PATH_WALK_LIMITS = {
 const sqliteDatabaseExtensionPattern = "(?:sqlite|db)";
 const sqliteSidecarPattern = SQLITE_SIDECAR_SUFFIXES.map(escapeRegExp).join("|");
 const sqliteBasePathPattern = new RegExp(
-  `^(.*\\.${sqliteDatabaseExtensionPattern})(?:${sqliteSidecarPattern})?$`,
-  "i"
+  `^(.*\\.${sqliteDatabaseExtensionPattern})(${sqliteSidecarPattern})?$`,
+  "is"
 );
 const sqliteWildcardPattern = new RegExp(`^(.*\\.${sqliteDatabaseExtensionPattern})\\*$`, "i");
 
@@ -22,10 +22,21 @@ export function expandHome(input: string, home = homedir()): string {
   return path.normalize(input.startsWith("~/") ? path.join(home, input.slice(2)) : input);
 }
 
-export function getSQLiteBasePath(targetPath: string): string | undefined {
-  if (targetPath.includes("*")) return undefined;
+// 中繼資料使用實際路徑。清理清單的樣式另有限制，不可將星號或換行當作檔名的一部分。
+export function sqliteFileParts(file: string): { base: string; suffix?: string } | undefined {
+  const match = sqliteBasePathPattern.exec(file);
+  return match ? { base: match[1]!, suffix: match[2]?.toLowerCase() } : undefined;
+}
 
-  return sqliteBasePathPattern.exec(targetPath)?.[1];
+export function getSQLiteBasePath(targetPath: string): string | undefined {
+  if (/[*\r\n\u2028\u2029]/.test(targetPath)) return undefined;
+  return sqliteFileParts(targetPath)?.base;
+}
+
+export function withSqliteSidecars(files: string[]): string[] {
+  return files.flatMap((file) => sqliteFileParts(file)?.base === file
+    ? [file, ...SQLITE_SIDECAR_SUFFIXES.map((suffix) => file + suffix)]
+    : [file]);
 }
 
 export async function resolvePattern(pattern: string, home = homedir()): Promise<string[]> {
@@ -73,8 +84,22 @@ export async function pathExists(targetPath: string): Promise<boolean> {
   }
 }
 
+// 開啟的描述元仍可指向已被換走的舊檔。讀完須再核對名稱，才能把結果歸給該路徑。
+async function stableRead(handle: FileHandle, file: string, before: Stats): Promise<boolean> {
+  const after = await handle.stat();
+  const current = await fs.lstat(file);
+  for (const info of [after, current]) {
+    if (!info.isFile() || info.dev !== before.dev || info.nlink !== before.nlink ||
+        (info.ino === before.ino && (info.mode !== before.mode || info.uid !== before.uid))) {
+      throw new Error("File type, storage or permissions changed while reading. Try again.");
+    }
+  }
+  return [after, current].every((info) =>
+    info.ino === before.ino && info.size === before.size && info.mtimeMs === before.mtimeMs);
+}
+
 // 只讀取開檔時的大小加一個位元組，避免持續增長的檔案耗盡記憶體。
-export async function readBoundedFile(handle: FileHandle, limit: number, limitMessage: string): Promise<Buffer> {
+export async function readBoundedFile(handle: FileHandle, file: string, limit: number, limitMessage: string): Promise<Buffer> {
   const stat = await handle.stat();
   if (!stat.isFile()) throw new Error("Metadata must be a regular file.");
   if (stat.size > limit) throw new Error(limitMessage);
@@ -86,14 +111,86 @@ export async function readBoundedFile(handle: FileHandle, limit: number, limitMe
     total += bytesRead;
   }
   if (total !== stat.size) throw new Error("Metadata size changed while reading. Try again.");
+  if (!await stableRead(handle, file, stat)) throw new Error("File changed while reading. Try again.");
   return bytes.subarray(0, total);
 }
 
-export async function getPathIdentity(targetPath: string): Promise<ScanPathIdentity | undefined> {
-  return (await getPathSnapshot(targetPath))?.identity;
+// end 包含結尾位置，多讀一個位元組即可偵測增長；變動中的檔案不回傳摘要。
+export async function hashBoundedFile(handle: FileHandle, file: string, stat: Stats): Promise<string | undefined> {
+  const hash = createHash("sha256");
+  const stream = handle.createReadStream({ start: 0, end: stat.size, autoClose: false });
+  for await (const chunk of stream) hash.update(chunk as Buffer);
+  if (!await stableRead(handle, file, stat) || stream.bytesRead !== stat.size) return undefined;
+  return hash.digest("hex");
 }
 
-export async function getPathSnapshot(targetPath: string, options: { fileOnly?: boolean } = {}): Promise<{
+// 同一次走訪重用固定容量的緩衝區。讀取期間先取出，避免並行的讀取互相覆寫。
+const reviewBuffers = new WeakMap<PathWalkBudget, Buffer>();
+
+async function reviewFile(handle: FileHandle, file: string, stat: Stats, budget: PathWalkBudget): Promise<string> {
+  const buffer = reviewBuffers.get(budget) ?? Buffer.allocUnsafe(256 * 1024);
+  reviewBuffers.delete(budget);
+  try {
+    const hash = createHash("sha256");
+    let total = 0;
+    while (total <= stat.size) {
+      assertWalkBudget(budget, file, 0);
+      const size = Math.min(buffer.length, stat.size + 1 - total);
+      const { bytesRead } = await handle.read(buffer, 0, size, total);
+      if (!bytesRead) break;
+      hash.update(buffer.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    if (total !== stat.size || !await stableRead(handle, file, stat)) {
+      throw new Error("Conversation file changed while reading. Try again.");
+    }
+    return hash.digest("hex");
+  } finally {
+    buffer.fill(0, 0, Math.min(buffer.length, stat.size + 1));
+    reviewBuffers.set(budget, buffer);
+  }
+}
+
+// 先計入整個提供者的走訪用量，通過上限後才讀內容，避免提前讀取巨大的稀疏檔。
+export class FileReview {
+  private readonly files: { file: string; stat: Stats }[] = [];
+  private readonly root: string;
+  private readonly budget: PathWalkBudget;
+
+  constructor(root: string, budget = createPathWalkBudget()) {
+    this.root = root;
+    this.budget = budget;
+  }
+
+  add(file: string, stat: Stats): void {
+    this.files.push({ file, stat });
+  }
+
+  async digest(): Promise<string> {
+    const hash = createHash("sha256");
+    this.files.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+    for (const { file, stat } of this.files) {
+      assertWalkBudget(this.budget, file, 0);
+      const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size ||
+            opened.mtimeMs !== stat.mtimeMs) throw new Error("Conversation file changed before reading. Try again.");
+        const digest = await reviewFile(handle, file, stat, this.budget);
+        hash.update(JSON.stringify(path.relative(this.root, file))).update(digest);
+      } finally { await handle.close(); }
+    }
+    return hash.digest("hex");
+  }
+}
+
+export async function getPathIdentity(targetPath: string, review = false): Promise<ScanPathIdentity | undefined> {
+  return (await getPathSnapshot(targetPath, { review }))?.identity;
+}
+
+export async function getPathSnapshot(targetPath: string, options: {
+  fileOnly?: boolean; budget?: PathWalkBudget; review?: boolean | FileReview
+} = {}): Promise<{
   identity: ScanPathIdentity;
   sizeBytes: number;
 } | undefined> {
@@ -119,17 +216,21 @@ export async function getPathSnapshot(targetPath: string, options: { fileOnly?: 
         ? "symlink"
         : "other";
 
-  const tree = kind === "directory"
-    ? await walkPath(targetPath, createLimiter(32), "snapshot", stat)
+  if (options.budget) consumePathWalkBudget(options.budget, targetPath);
+  const contents = options.review === true ? new FileReview(targetPath, options.budget) : options.review || undefined;
+  const tree = kind === "directory" || options.budget || contents
+    ? await walkPath(targetPath, createLimiter(32), { device: stat.dev, contents }, stat, options.budget)
     : undefined;
   return {
     identity: {
       device: stat.dev,
       inode: stat.ino,
       modifiedMs: stat.mtimeMs,
+      changedMs: stat.ctimeMs,
+      reviewDigest: options.review === true ? await contents!.digest() : undefined,
       sizeBytes: stat.size,
       kind,
-      treeFingerprint: tree?.fingerprint
+      treeFingerprint: kind === "directory" ? tree?.fingerprint : undefined
     },
     sizeBytes: tree?.sizeBytes ?? stat.size
   };
@@ -179,7 +280,7 @@ export async function getPathSize(
 }
 
 type Limit = <T>(operation: () => Promise<T>) => Promise<T>;
-type WalkMode = "size" | "snapshot";
+type WalkMode = "size" | { device: number; contents?: FileReview };
 export interface PathWalkBudget {
   entries: number;
   bytes: number;
@@ -245,6 +346,10 @@ async function walkPath(
     throw error;
   }
 
+  // 搬移父目錄可能連帶改變掛載位置。讀取子樹前先核對裝置。
+  if (mode !== "size" && stat.dev !== mode.device) {
+    throw new Error("Cleanup cannot move a directory containing another mounted filesystem.");
+  }
   const kind = stat.isDirectory()
     ? "directory"
     : stat.isFile()
@@ -252,13 +357,14 @@ async function walkPath(
       : stat.isSymbolicLink()
         ? "symlink"
         : "other";
-  const hash = mode === "snapshot" ? createHash("sha256") : undefined;
+  const hash = mode === "size" ? undefined : createHash("sha256");
   hash?.update(JSON.stringify([
     kind,
     stat.dev,
     stat.ino,
     stat.mode,
     stat.mtimeMs,
+    stat.ctimeMs,
     stat.size
   ]));
 
@@ -271,7 +377,7 @@ async function walkPath(
       if (mode === "size" && isMissingPath(error)) return { sizeBytes: 0 };
       throw error;
     }
-    if (mode === "snapshot") children.sort();
+    if (hash) children.sort();
     sizeBytes = 0;
     // 分批建立工作，避免大型單層目錄一次配置所有 Promise 與等待佇列。
     for (let offset = 0; offset < children.length; offset += 64) {
@@ -293,6 +399,7 @@ async function walkPath(
   } else {
     budget.bytes += stat.size;
     assertWalkBudget(budget, targetPath, depth);
+    if (kind === "file" && mode !== "size") mode.contents?.add(targetPath, stat);
   }
 
   return { fingerprint: hash?.digest("hex"), sizeBytes };

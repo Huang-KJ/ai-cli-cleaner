@@ -3,13 +3,90 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { claimPaths, snapshotClaimIdentity } from "../src/fs/claims.js";
-import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
+import { fixtureHomeAlias, fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 import { withOperation, listOperations, inspectOperation, wrapOperationTrash } from "../src/recovery/operations.js";
 import { moveToSystemTrash } from "../src/fs/trash.js";
 import { rename } from "node:fs/promises";
 import { cleanEntries } from "../src/cleaners/clean.js";
 
 describe("anchored private claims", () => {
+  it("keeps a temporary claim inspectable when TMPDIR switches from an alias to the physical directory", async () => {
+    const home = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
+    const temporary = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-alias-"));
+    const alias = await fixtureHomeAlias(temporary);
+    try {
+      vi.stubEnv("TMPDIR", alias.path);
+      const source = path.join(alias.path, "source.json");
+      await writeFile(source, "{}");
+      await withOperation({ home, kind: "clean", target: ["codex"] }, async () => {
+        const claim = await claimPaths(alias.path, [{ path: source, identity: snapshotClaimIdentity(source) }]);
+        await claim.rollback();
+      });
+      const [summary] = await listOperations(home);
+      const physical = await realpath(temporary);
+      vi.stubEnv("TMPDIR", physical);
+      const inspection = await inspectOperation(summary!.id, home);
+      expect(inspection.claims[0]).toMatchObject({ status: "recorded", state: "restored",
+        targets: [expect.objectContaining({ source: path.join(physical, "source.json") })] });
+      const file = path.join(home, ".ai-cli-cleaner", "operations", summary!.id, "operation.json");
+      const journal = JSON.parse(await readFile(file, "utf8"));
+      journal.claims[0].paths = [source];
+      await writeFile(file, JSON.stringify(journal));
+      expect((await inspectOperation(summary!.id, home)).claims[0]).toMatchObject({ status: "pending" });
+    } finally {
+      vi.unstubAllEnvs();
+      if (alias.root) await fixtureTrash(alias.root, { recursive: true });
+      await fixtureTrash(temporary, { recursive: true });
+      await fixtureTrash(home, { recursive: true });
+    }
+  });
+
+  it.each(["different source", "duplicate slot", "spurious shortened slot", "missing target", "duplicate state"])(
+    "rejects a claim with a %s before showing manual recovery mappings", async (issue) => {
+      const home = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
+      try {
+        const sources = ["first", "second"].map((name) => path.join(home, name));
+        for (const file of sources) await writeFile(file, "preserved");
+        await withOperation({ home, kind: "clean", target: ["codex"] }, async () => {
+          const claim = await claimPaths(home, sources.map((file) => ({ path: file, identity: snapshotClaimIdentity(file) })));
+          await claim.rollback();
+        });
+        const [summary] = await listOperations(home);
+        const { claims } = await inspectOperation(summary!.id, home);
+        const file = claims[0]!.recordPath;
+        const record = JSON.parse(await readFile(file, "utf8"));
+        if (issue === "different source") record.targets[0].source = path.join(home, "unrelated");
+        if (issue === "duplicate slot") record.targets[1].slot = record.targets[0].slot;
+        if (issue === "spurious shortened slot") record.targets[0].slot = "000-item-11111111-1111-4111-9111-111111111111";
+        if (issue === "missing target") record.targets.pop();
+        const text = issue === "duplicate state" ? '{"state":"held",' + JSON.stringify(record).slice(1) : JSON.stringify(record);
+        await writeFile(file, text);
+        await expect(inspectOperation(summary!.id, home)).rejects.toThrow(/claim/i);
+        for (const source of sources) expect(await readFile(source, "utf8")).toBe("preserved");
+      } finally { await fixtureTrash(home, { recursive: true }); }
+    });
+
+  it.each(["a".repeat(242), "測".repeat(84), "x".repeat(255)])(
+    "keeps long names recoverable and allows room for a Trash collision suffix (%#)", async (name) => {
+      const home = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
+      try {
+        const source = path.join(home, name);
+        await writeFile(source, "synthetic content");
+        const identity = snapshotClaimIdentity(source);
+        const claim = await withOperation({ home, kind: "clean", target: ["codex"] },
+          () => claimPaths(home, [{ path: source, identity }]));
+        const held = claim.files.get(source)!;
+        const data = JSON.parse(await readFile(path.join(claim.directory, "claim.json"), "utf8"));
+        expect(data.targets).toEqual([expect.objectContaining({ source, slot: path.basename(held) })]);
+        const [summary] = await listOperations(home);
+        expect((await inspectOperation(summary!.id, home)).claims[0]?.targets).toEqual(data.targets);
+        expect(Buffer.byteLength(`${path.basename(held)}.10000.trashinfo`)).toBeLessThanOrEqual(255);
+        await claim.rollback();
+        expect(snapshotClaimIdentity(source).inode).toBe(identity.inode);
+        expect(await readFile(source, "utf8")).toBe("synthetic content");
+      } finally { await fixtureTrash(home, { recursive: true }); }
+    });
+
   it.each([["a", "a"], ["a", "a/b/c"], ["a/b/c", "a"]])(
     "rejects overlapping targets %s and %s in either order before the helper runs", async (first, second) => {
       const home = await fixtureTemp(path.join(tmpdir(), "cleaner-claim-"));
@@ -281,7 +358,15 @@ describe("anchored private claims", () => {
       expect(inspected.operation.claims?.[0]?.home).toBe(await realpath(tmpdir()));
       expect(inspected.claims[0]?.state).toBe("trashed");
       expect(await readFile(path.join(temporary, "trash-result"), "utf8")).toBe("private preflight copy");
+      // 變更暫存根後不能開啟舊根的未驗證內容，也不應失去其餘操作日誌。
+      await writeFile(path.join(directory, "claim.json"), "no longer trusted");
+      vi.stubEnv("TMPDIR", home);
+      const later = await inspectOperation(summary!.id, home);
+      expect(later.claims[0]).toMatchObject({ directory, status: "pending" });
+      expect(later.claims[0]?.targets).toBeUndefined();
+      expect(later.instructions.join(" ")).toMatch(/temporary root/i);
     } finally {
+      vi.unstubAllEnvs();
       if (directory) await rename(directory, path.join(temporary, "completed-claim"));
       await fixtureTrash(home, { recursive: true, force: true });
       await fixtureTrash(temporary, { recursive: true, force: true });

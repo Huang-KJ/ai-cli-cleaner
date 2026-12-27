@@ -22,6 +22,38 @@ async function fixture() {
 }
 
 describe("Antigravity shared protobuf safety", () => {
+  it.each([
+    ["lastConversations.json", JSON.stringify([id]), /legacy.*cache/i],
+    ["last_conversations.json", `{"work":"${id}","work":"another"}`, /duplicate keys/i]
+  ] as const)("refuses ambiguous recent-conversation references in %s before moving data", async (name, content, reason) => {
+    const f = await fixture();
+    const selected = (await discoverAntigravityConversations(f.home)).conversations[0]!;
+    const file = path.join(f.root, "cache", name);
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(file, content);
+    const current = (await discoverAntigravityConversations(f.home)).conversations[0]!;
+    expect(current.disabledReason).toMatch(reason);
+    const trash = vi.fn();
+    const result = await deleteConversations([selected], { home: f.home, trash, checkOpenPaths: closed });
+    expect(result.failures[0]?.error.message).toMatch(reason);
+    expect(trash).not.toHaveBeenCalled();
+    expect(await fs.readFile(f.conversation, "utf8")).toBe("synthetic selected contents");
+    expect(await fs.readFile(file, "utf8")).toBe(content);
+  });
+
+  it.each(["", "{}", "[]"])("allows selected deletion with an empty legacy cache %j", async (content) => {
+    const f = await fixture();
+    const file = path.join(f.root, "cache", "lastConversations.json");
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(file, content);
+    const selected = (await discoverAntigravityConversations(f.home)).conversations[0]!;
+    expect(selected.disabledReason).toBeUndefined();
+    const result = await deleteConversations([selected], { home: f.home, checkOpenPaths: closed,
+      trash: async (files) => { for (const source of files) await fixtureTrash(source); } });
+    expect(result.failures).toEqual([]);
+    expect(await fs.readFile(file, "utf8")).toBe(content);
+  });
+
   it.each(["antigravity-cli", "antigravity-ide"])("keeps an unsupported %s shared summary visible but disables selected deletion without moving anything", async (rootName) => {
     const f = await fixture();
     const proto = path.join(f.home, ".gemini", rootName, "jetbox_summaries_proto.pb");

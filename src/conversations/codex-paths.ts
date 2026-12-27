@@ -1,6 +1,7 @@
 import path from "node:path";
+import { providerRoot } from "../cleaners/roots.js";
 import { promises as fs } from "node:fs";
-import { createPathWalkBudget, pathExists, readDirectoryBounded, SQLITE_SIDECAR_SUFFIXES } from "../fs/paths.js";
+import { createPathWalkBudget, pathExists, readDirectoryBounded, sqliteFileParts } from "../fs/paths.js";
 
 export interface CodexMetadataPaths {
   stateDatabase: string;
@@ -66,7 +67,7 @@ const codexFiles = {
 const metadataKeys = Object.keys(codexFiles) as (keyof CodexMetadataPaths)[];
 
 export function getCodexMetadataPaths(home: string, options: CodexMemoryOptions = {}): CodexMetadataPaths {
-  const root = path.join(home, ".codex");
+  const root = providerRoot(home, "codex");
   return scopeCodexMetadata(mapCodexMetadataPaths(codexFiles, (file) => path.join(root, file)), options);
 }
 
@@ -91,7 +92,7 @@ export function codexJsonlIndexes(paths: Partial<CodexMetadataPaths>) {
 }
 
 export async function assertKnownCodexDatabases(home: string): Promise<void> {
-  const root = path.resolve(home, ".codex");
+  const root = path.resolve(providerRoot(home, "codex"));
   const turnCache = path.join(root, codexFiles.turnMetadataDatabase);
   const known = new Set(codexMetadataFiles(getCodexMetadataPaths(home, { includeMemories: true })).map((file) => path.resolve(file)));
   const unknown: string[] = [];
@@ -108,10 +109,11 @@ export async function assertKnownCodexDatabases(home: string): Promise<void> {
     if (!stat.isDirectory()) throw new Error("Codex database storage must be a directory.");
     for await (const entry of readDirectoryBounded(directory, walkBudget)) {
       const file = path.join(directory, entry.name);
-      const base = file.replace(/-(?:wal|shm|journal)$/i, "");
-      if (/\.(?:sqlite|db)(?:-(?:wal|shm|journal))?$/i.test(entry.name)) {
-        const invalidSidecar = base === turnCache && file !== base &&
-          (!SQLITE_SIDECAR_SUFFIXES.some((suffix) => file === base + suffix) || !(await pathExists(base)));
+      const database = sqliteFileParts(file);
+      if (database) {
+        const { base, suffix } = database;
+        const invalidSidecar = base === turnCache && suffix !== undefined &&
+          (file !== base + suffix || !(await pathExists(base)));
         if (!known.has(base) || !entry.isFile() || invalidSidecar) unknown.push(path.relative(root, file));
       } else if (directory !== root && !entry.isFile()) {
         unknown.push(path.relative(root, file));

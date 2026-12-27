@@ -37,6 +37,11 @@ describe("conversation metadata values", () => {
     expect(isRecord("record")).toBe(false);
   });
 
+  it.each(["😀", "e\u0301", "👩‍💻", "🇹🇼"])("does not split a final %s grapheme at the 64-unit title limit", (unit) => {
+    const prefix = "x".repeat(60);
+    expect(cleanTitle(prefix + unit + "longer", "fallback")).toBe(prefix + "...");
+  });
+
   it("retains Error identity and wraps non-Error failures", () => {
     const error = new Error("original");
     expect(toError(error)).toBe(error);

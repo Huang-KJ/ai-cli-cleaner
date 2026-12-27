@@ -8,31 +8,45 @@ import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { discoverConversations } from "../dist/conversations/discover.js";
-import { deleteConversations } from "../dist/conversations/delete.js";
-import { prepareClean } from "../dist/cleaners/plan.js";
-import { findOpenPaths } from "../dist/fs/open-files.js";
-import { moveToSystemTrash } from "../dist/fs/trash.js";
-import { snapshotClaimIdentity } from "../dist/fs/claims.js";
-import { inspectOperation, listOperations, withOperation, wrapOperationTrash } from "../dist/recovery/operations.js";
 
 const args = process.argv.slice(2);
 const projectRoot = path.resolve(fileURLToPath(new URL("../", import.meta.url)));
 if (!args.includes("--run")) {
-  console.log("node scripts/verify-upstream.mjs --run [--provider=codex,copilot,grok,opencode,antigravity] [--opencode-bin=/absolute/path]\nBy default, verifies installed Codex, Copilot, and Grok CLIs. OpenCode requires an explicit binary path. Run npm run build first. Verification uses a fresh data root and a local mock or no-reply API; it does not use a real account or cloud model.");
+  console.log("node scripts/verify-upstream.mjs --run [--provider=codex,copilot,grok,opencode,antigravity] [--opencode-bin=/absolute/path]\nmacOS defaults to Codex, Copilot, and Grok. Linux requires an explicit selection of Codex, Copilot, or OpenCode. OpenCode requires an explicit binary path. Run npm run build first. Verification uses a fresh data root and a local mock or no-reply API; it does not use a real account or cloud model.");
   process.exit(args.length ? 2 : 0);
 }
 assert(args.every((arg) => arg === "--run" || arg.startsWith("--provider=") || arg.startsWith("--opencode-bin=")), "Unsupported verification option.");
 assert.equal(new Set(args.map((arg) => arg.split("=")[0])).size, args.length, "An option cannot be specified more than once.");
-const targets = (args.find((arg) => arg.startsWith("--provider="))?.slice("--provider=".length) ?? "codex,copilot,grok").split(",");
+const providers = args.find((arg) => arg.startsWith("--provider="))?.slice("--provider=".length);
+const targets = (providers ?? "codex,copilot,grok").split(",");
 assert(targets.every((target) => ["codex", "copilot", "grok", "opencode", "antigravity"].includes(target)), "Supported providers: codex, copilot, grok, opencode, antigravity.");
 assert.equal(new Set(targets).size, targets.length, "A provider cannot be specified more than once.");
 assert.equal(Boolean(args.find((arg) => arg.startsWith("--opencode-bin="))), targets.includes("opencode"), "To verify OpenCode, provide --opencode-bin; this option is only valid when OpenCode is selected.");
-assert.equal(process.platform, "darwin");
+if (process.platform === "linux") {
+  assert(providers && targets.every((target) => ["codex", "copilot", "opencode"].includes(target)),
+    "Linux verification requires an explicit --provider selection of codex, copilot, or opencode.");
+  assert.notEqual(process.getuid(), 0, "Run upstream verification as an unprivileged user.");
+}
+
+// 先驗證參數；顯示使用說明不必載入建置結果。
+const { assertSupportedPlatform, getNodeSupport } = await import("../dist/platform.js");
+assertSupportedPlatform();
+const support = getNodeSupport();
+assert(support.supported, support.message);
+const { createTemporaryDirectory, usePrivateTemporaryRoot } = await import("../dist/fs/temporary.js");
+const { discoverConversations } = await import("../dist/conversations/discover.js");
+const { deleteConversations } = await import("../dist/conversations/delete.js");
+const { prepareClean } = await import("../dist/cleaners/plan.js");
+const { findOpenPaths } = await import("../dist/fs/open-files.js");
+const { moveToSystemTrash } = await import("../dist/fs/trash.js");
+const { snapshotClaimIdentity } = await import("../dist/fs/claims.js");
+const { inspectOperation, listOperations, withOperation, wrapOperationTrash } = await import("../dist/recovery/operations.js");
+usePrivateTemporaryRoot();
 let root;
 let identity;
 let base;
 const responseText = "UPSTREAM_SYNTHETIC_RESPONSE";
+const syntheticGeminiKey = "synthetic-no-credential";
 const requests = [];
 const children = new Map();
 const stopping = new Map();
@@ -44,10 +58,18 @@ const server = http.createServer(async (request, response) => {
   try {
   let source = "";
   for await (const chunk of request) source += chunk;
-  const requestEvidence = { method: request.method, path: request.url };
+  const requestEvidence = { method: request.method, path: request.url.split("?", 1)[0] };
   requests.push(requestEvidence);
   const input = source ? JSON.parse(source) : {};
   if (/\/v1beta\/models\/.+:streamGenerateContent\?alt=sse$/.test(request.url)) {
+    // 只記錄合成憑證是否符合預期，不記錄請求標頭或金鑰。
+    requestEvidence.syntheticCredential = request.headers["x-goog-api-key"] === syntheticGeminiKey &&
+      !Object.hasOwn(request.headers, "authorization");
+    if (!requestEvidence.syntheticCredential) {
+      response.writeHead(403);
+      response.end();
+      return;
+    }
     requestEvidence.selectedContext = JSON.stringify(input.contents).includes("UPSTREAM_SYNTHETIC_SELECTED");
     requestEvidence.retainedContext = JSON.stringify(input.contents).includes("UPSTREAM_SYNTHETIC_RETAINED");
     const result = { candidates: [{ content: { role: "model", parts: [{ text: responseText }] }, finishReason: "STOP", index: 0 }],
@@ -103,7 +125,7 @@ const server = http.createServer(async (request, response) => {
   }
 });
 server.on("connect", (request, socket) => {
-  requests.push({ method: "CONNECT", path: request.url, blocked: true });
+  requests.push({ method: "CONNECT", path: "[redacted]", blocked: true });
   socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
 });
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => {
@@ -343,16 +365,7 @@ async function verifyCodex() {
   assert(selected && !selected.disabledReason, selected?.disabledReason ?? "Cleaner could not discover upstream conversations.");
   assert(discovered.conversations.some((item) => item.id === ids[1]));
   for (const id of ids) assert(JSON.stringify(await codexRead(binary, home, id)).includes(responseText));
-  const moved = [];
-  const trash = wrapOperationTrash(async (files) => {
-    for (const source of files) {
-      assert(inside(home, source), "Trash sources must stay inside this run's data root.");
-      const destination = path.join(home, "sink", `${moved.length}-${path.basename(source)}`);
-      await fs.mkdir(path.dirname(destination), { recursive: true });
-      await fs.rename(source, destination);
-      moved.push({ source, destination });
-    }
-  });
+  const { moved, trash } = fixtureTrash(home);
   const deleted = await withOperation({ home, kind: "conversations", target: ["codex"] }, () =>
     deleteConversations([selected], { home, trash, checkOpenPaths: findOpenPaths }));
   assert.equal(deleted.failures.length, 0, deleted.failures.map((failure) => failure.error.message).join("\n"));
@@ -452,16 +465,7 @@ async function verifyOpenCode() {
   assert.equal(discovered.warnings.length, 0, discovered.warnings.join("\n"));
   const selected = discovered.conversations.find((item) => item.id === ids[0]);
   assert(selected && !selected.disabledReason, selected?.disabledReason ?? "Cleaner could not discover upstream conversations.");
-  const moved = [];
-  const trash = wrapOperationTrash(async (files) => {
-    for (const source of files) {
-      assert(inside(home, source));
-      const destination = path.join(home, "sink", `${moved.length}-${path.basename(source)}`);
-      await fs.mkdir(path.dirname(destination), { recursive: true });
-      await fs.rename(source, destination);
-      moved.push({ source, destination });
-    }
-  });
+  const { moved, trash } = fixtureTrash(home);
   const deleted = await withOperation({ home, kind: "conversations", target: ["opencode"] }, () =>
     deleteConversations([selected], { home, trash, checkOpenPaths: findOpenPaths }));
   assert.equal(deleted.failures.length, 0, deleted.failures.map((failure) => failure.error.message).join("\n"));
@@ -505,25 +509,26 @@ async function verifyAntigravity() {
   const home = path.join(root, "antigravity");
   await fs.mkdir(path.join(home, "workspace"), { recursive: true, mode: 0o700 });
   const binary = await resolveBinary("agy");
-  const bytes = await fs.readFile(binary);
-  assert.equal(hash(bytes), "cf09a8a34554d3c6d4d950362596acbdef8cd98af8c75b3d4a6def50c1a560a7",
-    "Antigravity verification is pinned to binary 1.3.5; re-verify authentication isolation before testing a different binary.");
-  // 舊版本若不認得隔離 API 模式，必須在啟動前停止，避免回落至共用 keyring。
-  for (const literal of ["modelProvider", "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"]) {
-    assert(bytes.includes(Buffer.from(literal)), `This agy binary does not contain the isolation setting ${literal}.`);
-  }
+  const { verifyAntigravityBinary } = await import("./antigravity-binary.mjs");
+  const binarySha256 = verifyAntigravityBinary(binary);
   const profile = path.join(home, ".gemini", "antigravity-cli");
   await fs.mkdir(profile, { recursive: true, mode: 0o700 });
   await fs.writeFile(path.join(profile, "settings.json"), JSON.stringify({ modelProvider: "gemini" }), { mode: 0o600, flag: "wx" });
   const endpoint = new URL(base).origin;
-  const extra = { GEMINI_API_KEY: "synthetic-no-credential", GOOGLE_GEMINI_BASE_URL: endpoint,
+  const extra = { GEMINI_API_KEY: syntheticGeminiKey, GOOGLE_GEMINI_BASE_URL: endpoint,
     AGY_CLI_DISABLE_AUTO_UPDATE: "true", HTTP_PROXY: endpoint, HTTPS_PROXY: endpoint, ALL_PROXY: endpoint,
     NO_PROXY: "127.0.0.1,localhost" };
-  const cli = (parameters) => run(binary, parameters, home, 30_000, extra);
+  const cli = async (parameters) => {
+    const before = requests.length;
+    const result = await run(binary, parameters, home, 30_000, extra);
+    assert(!requests.slice(before).some((item) => item.syntheticCredential === false),
+      "Antigravity did not use the isolated Gemini credential.");
+    return result;
+  };
   const version = await cli(["--version"]);
   assert.equal(version.code, 0, version.stderr);
   assert.equal(version.stdout.trim(), "1.3.5", "Unknown Antigravity version; re-verify the isolation settings.");
-  const evidence = { provider: "antigravity", version: version.stdout.trim(), binarySha256: hash(bytes),
+  const evidence = { provider: "antigravity", version: version.stdout.trim(), binarySha256,
     authentication: "isolated-gemini-provider-with-synthetic-placeholder-key", cloudModelVerified: false, stages: [] };
   report.cases.push(evidence);
   const prompt = (marker) => ["--print", `Synthetic cleaner acceptance ${marker}. Reply only with the synthetic response; do not use tools.`,
@@ -651,7 +656,8 @@ async function verifyCopilot() {
   const evidence = { provider: "copilot", version: version.stdout.split("\n")[0], binarySha256: hash(await fs.readFile(await fs.realpath(binary))), stages: [] };
   report.cases.push(evidence);
   const ids = [randomUUID(), randomUUID()];
-  const prompt = ["-p", "Synthetic cleaner acceptance. Do not use tools. Reply with the synthetic fixture response.", "--allow-all-tools"];
+  const prompt = ["-p", "Synthetic cleaner acceptance. Do not use tools. Reply with the synthetic fixture response.",
+    "--deny-tool=write", "--deny-tool=shell"];
   for (const id of ids) {
     const created = await cli(["--session-id", id, ...prompt]);
     assert.equal(created.code, 0, created.stderr);
@@ -751,7 +757,7 @@ async function verifyGrok() {
 
 try {
   const temporary = await fs.realpath(tmpdir());
-  root = await fs.mkdtemp(path.join(temporary, "ai-cleaner-upstream-"));
+  root = await createTemporaryDirectory(path.join(temporary, "ai-cleaner-upstream-"));
   identity = await fs.lstat(root);
   report.ownedRoot = root;
   console.error(`Upstream verification fixture root: ${root}`);

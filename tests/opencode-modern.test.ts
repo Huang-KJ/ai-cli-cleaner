@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 import { discoverConversations } from "../src/conversations/discover.js";
 import { deleteConversations } from "../src/conversations/delete.js";
+import { prepareClean } from "../src/cleaners/plan.js";
+import { withOperation, wrapOperationTrash } from "../src/recovery/operations.js";
 
 const homes: string[] = [];
 const selectedId = "ses_selected";
@@ -100,8 +102,54 @@ function change(file: string, sql: string): void {
 }
 
 describe("OpenCode 1.19.0 session projections and event history", () => {
+  it("checks session existence without converting unrelated 64-bit fields to JS numbers", async () => {
+    const item = await modernFixture();
+    change(item.file, "ALTER TABLE session ADD COLUMN opaque INTEGER DEFAULT 9223372036854775807");
+    const before = await fs.readFile(item.file);
+    const preview = await deleteConversations([item.selected], { ...item, dryRun: true });
+    expect(preview.failures).toEqual([]);
+    expect(preview.previewed).toEqual([item.selected]);
+    expect(await fs.readFile(item.file)).toEqual(before);
+    const result = await deleteConversations([item.selected], item);
+    expect(result.failures).toEqual([]);
+    const db = new DatabaseSync(item.file, { readOnly: true });
+    try {
+      const query = db.prepare("SELECT id, opaque FROM session ORDER BY id");
+      query.setReadBigInts(true);
+      expect(query.all()).toEqual(["ses_retained", "ses_selected-longer"].map((id) => ({ id, opaque: 9223372036854775807n })));
+    } finally { db.close(); }
+  });
+
+  it("does not prepare another database copy after an interrupted move halts a selection", async () => {
+    const item = await modernFixture();
+    const next = (await discoverConversations(["opencode"], { home: item.home })).conversations
+      .find(({ id }) => id === "ses_retained")!;
+    const before = rows(item.file);
+    const open = fs.open.bind(fs);
+    let stopped = false;
+    const reads: string[] = [];
+    const spy = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      if (stopped && args[0] === item.file) reads.push(item.file);
+      return open(...args);
+    });
+    try {
+      const result = await withOperation({ home: item.home, target: ["opencode"], kind: "conversations" }, () =>
+        deleteConversations([item.selected, next], { ...item, trash: wrapOperationTrash(async () => {
+          stopped = true;
+          throw new Error("synthetic move failed");
+        }) }));
+      expect(result.failures.map(({ conversation }) => conversation.id)).toEqual([selectedId, next.id]);
+      expect(result.failures[0]?.error.message).toContain("synthetic move failed");
+      expect(result.failures[1]?.error.message).toContain("further changes stopped");
+      expect(reads).toEqual([]);
+      expect(rows(item.file)).toEqual(before);
+    } finally { spy.mockRestore(); }
+  });
+
   it("deletes populated projections and journal exactly, preserving prefixes, unrelated owners, credentials and migrations", async () => {
     const item = await modernFixture();
+    change(item.file, `INSERT INTO event_sequence VALUES('project-retained',1,NULL);
+      INSERT INTO event VALUES('event-project','project-retained',1,'project.created.1','{"projectID":"project-retained"}');`);
     const before = rows(item.file);
     const result = await deleteConversations([item.selected], item);
     expect(result.failures).toEqual([]);
@@ -114,6 +162,16 @@ describe("OpenCode 1.19.0 session projections and event history", () => {
     await expect(fs.lstat(item.diff)).rejects.toMatchObject({ code: "ENOENT" });
     const backup = item.moved.find((file) => !file.endsWith(".json"))!;
     expect(rows(path.join(backup, "001-opencode.db"))).toEqual(before);
+  });
+
+  it("preserves an unrelated aggregate with ambiguous ownership during selected deletion", async () => {
+    const item = await modernFixture();
+    change(item.file, `UPDATE event SET data='{"sessionID":"ses_retained","projectID":"project"}' WHERE aggregate_id='ses_retained'`);
+    const before = rows(item.file);
+    const result = await deleteConversations([item.selected], item);
+    expect(result.failures).toEqual([]);
+    expect(result.deleted).toEqual([item.selected]);
+    expect(rows(item.file).event).toEqual(before.event!.filter((row) => row.aggregate_id !== selectedId));
   });
 
   it("previews every new selected table without modifying any source or creating recovery", async () => {
@@ -130,6 +188,11 @@ describe("OpenCode 1.19.0 session projections and event history", () => {
   it.each([
     ["selected payload owner", `UPDATE event SET data='{"sessionID":"ses_retained"}' WHERE aggregate_id='ses_selected'`],
     ["selected payload missing owner", `UPDATE event SET data='{}' WHERE aggregate_id='ses_selected'`],
+    ["duplicate payload owner", `UPDATE event SET data='{"sessionID":"ses_retained","sessionID":"ses_selected"}' WHERE aggregate_id='ses_selected'`],
+    ["selected session event mixing project ownership", `UPDATE event SET data='{"sessionID":"ses_selected","projectID":"project"}' WHERE aggregate_id='ses_selected'`],
+    ["selected project event mixing session ownership", `UPDATE event SET type='project.created.1', data='{"sessionID":"ses_selected","projectID":"ses_selected"}' WHERE aggregate_id='ses_selected'`],
+    ["selected workspace event claiming only session ownership", `UPDATE event SET type='workspace.created.1' WHERE aggregate_id='ses_selected'`],
+    ["selected project ownership under retained aggregate", `UPDATE event SET data='{"projectID":"ses_selected","sessionID":"ses_retained"}' WHERE aggregate_id='ses_retained'`],
     ["malformed payload", `UPDATE event SET data='not-json' WHERE aggregate_id='ses_selected'`],
     ["selected history under retained aggregate", `UPDATE event SET data='{"sessionID":"ses_selected"}' WHERE aggregate_id='ses_retained'`],
     ["input and message owner conflict", `UPDATE session_input SET session_id='ses_retained' WHERE id='next-ses_selected'`],
@@ -147,6 +210,53 @@ describe("OpenCode 1.19.0 session projections and event history", () => {
     expect(item.trash).not.toHaveBeenCalled();
     expect(await fs.readFile(item.file)).toEqual(before);
     await expect(fs.readFile(item.diff, "utf8")).resolves.toContain("synthetic.ts");
+  });
+
+  it.each([
+    ["an unknown view", "CREATE VIEW future_sessions AS SELECT id FROM session"],
+    ["an unknown event with matching IDs", "UPDATE event SET type='future.created.1' WHERE aggregate_id='ses_selected'"],
+    ["a future session event version", "UPDATE event SET type='session.created.2' WHERE aggregate_id='ses_selected'"]
+  ])("rejects %s during selected preflight and execution", async (_name, sql) => {
+    const item = await modernFixture();
+    change(item.file, sql!);
+    const before = await fs.readFile(item.file);
+    for (const dryRun of [true, false]) {
+      const result = await deleteConversations([item.selected], { ...item, dryRun });
+      expect(result.failures).toHaveLength(1);
+      expect(result.failures[0]?.error.message).toMatch(/view|event type/i);
+      expect(result.previewed).toEqual([]);
+      expect(result.deleted).toEqual([]);
+    }
+    expect(item.trash).not.toHaveBeenCalled();
+    expect(await fs.readFile(item.file)).toEqual(before);
+    await expect(fs.readFile(item.diff, "utf8")).resolves.toContain("synthetic.ts");
+  });
+
+  it("accepts known versioned session and message events in both cleanup modes", async () => {
+    const item = await modernFixture();
+    change(item.file, `INSERT INTO event VALUES
+      ('message','ses_selected',2,'message.updated.1','{"sessionID":"ses_selected"}'),
+      ('part','ses_selected',3,'message.part.updated.1','{"sessionID":"ses_selected"}'),
+      ('step','ses_selected',4,'session.next.step.ended.2','{"sessionID":"ses_selected"}'),
+      ('tool','ses_selected',5,'session.next.tool.success.1','{"sessionID":"ses_selected"}')`);
+    const fresh = await discoverConversations(["opencode"], { home: item.home });
+    const selected = fresh.conversations.find((row) => row.id === selectedId)!;
+    const before = await fs.readFile(item.file);
+    const preview = await deleteConversations([selected], { ...item, dryRun: true });
+    expect(preview.previewed).toEqual([selected]);
+    expect(preview.failures).toEqual([]);
+    await expect(prepareClean(["opencode"], item)).resolves.toMatchObject({ operations: expect.any(Array) });
+    expect(await fs.readFile(item.file)).toEqual(before);
+    expect(item.trash).not.toHaveBeenCalled();
+  });
+
+  it("rejects unrecognized event types in bulk even with matching session IDs", async () => {
+    const item = await modernFixture();
+    change(item.file, "UPDATE event SET type='future.created.1' WHERE aggregate_id='ses_selected'");
+    const before = await fs.readFile(item.file);
+    await expect(prepareClean(["opencode"], item)).rejects.toThrow(/event type/i);
+    expect(item.trash).not.toHaveBeenCalled();
+    expect(await fs.readFile(item.file)).toEqual(before);
   });
 
   it("rolls back a cascade into preserved credentials during preflight", async () => {

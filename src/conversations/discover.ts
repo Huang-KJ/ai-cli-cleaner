@@ -1,14 +1,14 @@
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { readMetadataText } from "./metadata-json.js";
+import { providerRoot } from "../cleaners/roots.js";
 import { getProviderName } from "../cleaners/manifests.js";
-import type { ProviderId } from "../cleaners/types.js";
-import { consumePathWalkBudget, containsPath, createPathWalkBudget, getCanonicalPath, getPathSize, pathExists, readDirectoryBounded,
-  PathResourceLimitError, type PathWalkBudget } from "../fs/paths.js";
+import type { ProviderId, ScanPathIdentity } from "../cleaners/types.js";
+import { consumePathWalkBudget, containsPath, createPathWalkBudget, getCanonicalPath, getPathSnapshot, pathExists, readDirectoryBounded,
+  FileReview, PATH_WALK_LIMITS, PathResourceLimitError, type PathWalkBudget } from "../fs/paths.js";
 import { assertKnownCodexDatabases, codexMetadataFiles, getCodexMetadataPaths } from "./codex-paths.js";
 import { codexArtifactOwners, codexJsonlId, isCodexRolloutName } from "./codex-artifacts.js";
-import { readCodexResidualIds } from "./codex-inventory.js";
+import { codexLocalHostSql, readCodexResidualIds } from "./codex-inventory.js";
 import { discoverAntigravityConversations } from "./discover-antigravity.js";
 import { discoverClaudeConversations } from "./claude.js";
 import {
@@ -20,12 +20,15 @@ import {
   isValidStorageMonth
 } from "./owned-paths.js";
 import { readOpenCodeSessions } from "./opencode.js";
-import { assertGrokSummaryOwnership } from "./grok.js";
-import { readJsonlLines } from "./metadata-jsonl.js";
+import { assertGrokSummaryOwnership, readGrokSummary } from "./grok.js";
+import { readMetadataText } from "./metadata-json.js";
+import { readJsonlForDiscovery } from "./metadata-jsonl.js";
 import { withPrivateReadDatabase } from "./metadata-safety.js";
-import { columnNames, tableExists } from "./sqlite.js";
+import { columnNames, quoteIdentifier, tableExists } from "./sqlite.js";
 import { asIso, asString, cleanTitle, firstDate, firstString, isRecord, toError } from "./metadata-values.js";
-import { assertConversationId } from "./types.js";
+import { assertConversationId, reviewed } from "./types.js";
+import { fileVersion, ReviewRows } from "./review.js";
+import { copilotRevisions } from "./delete-copilot.js";
 import type {
   ConversationDeleteStrategy,
   ConversationDiscovery,
@@ -38,6 +41,9 @@ export interface DiscoverConversationOptions {
 }
 
 interface Candidate {
+  revision?: string;
+  memoryRevision?: string;
+  diffVersion?: string;
   providerId: ProviderId;
   providerName: string;
   id: string;
@@ -73,29 +79,32 @@ export async function discoverConversations(
   for (const target of [...new Set(targets)]) {
     try {
       const walkBudget = createPathWalkBudget();
-      if (target === "claude") {
-        const result = await discoverClaudeConversations(home, walkBudget);
-        conversations.push(...result.conversations);
-        warnings.push(...result.warnings);
-        continue;
+      let candidates: Candidate[];
+      switch (target) {
+        case "claude":
+        case "antigravity": {
+          const discover = target === "claude" ? discoverClaudeConversations : discoverAntigravityConversations;
+          const result = await discover(home, walkBudget);
+          conversations.push(...result.conversations);
+          warnings.push(...result.warnings);
+          continue;
+        }
+        case "codex": candidates = await discoverCodex(home, warnings, walkBudget, options.includeMemories); break;
+        case "copilot": candidates = await discoverCopilot(home, warnings, walkBudget); break;
+        case "opencode": candidates = await discoverOpenCode(home, walkBudget); break;
+        case "grok": candidates = await discoverGrok(home, warnings, walkBudget); break;
+        default: {
+          const unsupported: never = target;
+          throw new Error(`Unsupported conversation provider: ${unsupported}`);
+        }
       }
-      if (target === "antigravity") {
-        const result = await discoverAntigravityConversations(home, walkBudget);
-        conversations.push(...result.conversations);
-        warnings.push(...result.warnings);
-        continue;
-      }
-      const candidates = target === "codex"
-        ? await discoverCodex(home, warnings, walkBudget, options.includeMemories)
-        : target === "copilot"
-          ? await discoverCopilot(home, warnings, walkBudget)
-          : target === "opencode"
-            ? await discoverOpenCode(home)
-            : await discoverGrok(home, warnings, walkBudget);
       const providerConversations: ConversationRecord[] = [];
+      const checks = new Map<ConversationRecord, { identity: ScanPathIdentity; contents: FileReview }[]>();
       for (const candidate of candidates) {
         consumePathWalkBudget(walkBudget, `${candidate.providerId}:${candidate.id}`);
         const safePaths: string[] = [];
+        const pending: { identity: ScanPathIdentity; contents: FileReview }[] = [];
+        const files: string[] = candidate.diffVersion ? [candidate.diffVersion] : [];
         let sizeBytes = 0;
         let disabledReason = candidate.disabledReason;
         for (const candidatePath of [...new Set(candidate.dataPaths)]) {
@@ -121,15 +130,22 @@ export async function discoverConversations(
               warnings.push(`${candidate.providerName}: ${disabledReason}`);
               continue;
             }
+            const contents = new FileReview(candidatePath, walkBudget);
+            const snapshot = await getPathSnapshot(candidatePath, { budget: walkBudget, review: contents });
+            if (!snapshot || snapshot.identity.device !== info.dev || snapshot.identity.inode !== info.ino) {
+              throw new Error("Data path changed during discovery; refresh the list.");
+            }
             safePaths.push(candidatePath);
-            sizeBytes += await getPathSize(candidatePath, { budget: walkBudget });
+            pending.push({ identity: snapshot.identity, contents });
+            sizeBytes += snapshot.sizeBytes;
           } catch (error) {
             if (error instanceof PathResourceLimitError) throw error;
             disabledReason ??= `Cannot fully inspect candidate data path; deletion disabled: ${candidatePath}: ${toError(error).message}`;
             warnings.push(`${candidate.providerName}: ${disabledReason}`);
           }
         }
-        providerConversations.push({
+        const item: ConversationRecord = {
+          [reviewed]: { files, rows: candidate.revision, memories: candidate.memoryRevision },
           key: `${candidate.providerId}:${candidate.id}`,
           providerId: candidate.providerId,
           providerName: candidate.providerName,
@@ -145,7 +161,23 @@ export async function discoverConversations(
           deleteStrategy: candidate.deleteStrategy,
           disabledReason,
           warnings: [...new Set(candidate.warnings ?? [])]
-        });
+        };
+        providerConversations.push(item);
+        if (pending.length && !disabledReason) checks.set(item, pending);
+      }
+      for (const [item, pending] of checks) {
+        try {
+          const files = item[reviewed]!.files;
+          for (const { identity, contents } of pending) {
+            identity.reviewDigest = await contents.digest();
+            files.push(fileVersion(identity));
+          }
+          files.sort();
+        } catch (error) {
+          if (error instanceof PathResourceLimitError) throw error;
+          item.disabledReason = `Cannot verify conversation data; deletion disabled: ${toError(error).message}`;
+          warnings.push(`${item.providerName}: ${item.disabledReason}`);
+        }
       }
       conversations.push(...providerConversations);
     } catch (error) {
@@ -161,13 +193,22 @@ export async function discoverConversations(
   return { conversations, warnings: [...new Set(warnings)] };
 }
 
+// 清單只讀顯示與歸屬所需欄位，避免將無關的 BLOB 或 64 位元整數轉入 JavaScript。
+function codexListFields(columns: Set<string>, kind: "state" | "app"): string {
+  const fields = kind === "state" ? ["id", "thread_id", "rollout_path", "title", "name"] : ["thread_id", "title", "thread_name"];
+  fields.push("updated_at", "created_at", "cwd", "workspace");
+  const available = fields.filter((name) => columns.has(name));
+  if (!available.length) throw new Error("Codex thread metadata has no recognized columns.");
+  return available.map(quoteIdentifier).join(", ");
+}
+
 async function discoverCodex(
   home: string,
   warnings: string[],
   walkBudget: PathWalkBudget,
   includeMemories = false
 ): Promise<Candidate[]> {
-  const root = path.join(home, ".codex");
+  const root = providerRoot(home, "codex");
   try {
     const rootInfo = await fs.lstat(root);
     if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
@@ -184,13 +225,25 @@ async function discoverCodex(
     ...getCodexMetadataPaths(home, { includeMemories })
   };
   const { stateDatabase, sessionIndex } = metadata;
-  const index = await isNormalCodexFile(root, sessionIndex, warnings)
-    ? await readCodexSessionIndex(sessionIndex)
+  let indexDisabledReason: string | undefined;
+  const canReadIndex = async (file: string): Promise<boolean> => {
+    const parts = path.relative(root, file).split(path.sep);
+    const check = await validateExactStoragePath(file, root, parts, "file");
+    if (check.status === "invalid") {
+      const reason = `Codex: skipping file ${file} that failed safety validation: ${check.reason}`;
+      indexDisabledReason ??= reason;
+      warnings.push(reason);
+    }
+    return check.status === "valid";
+  };
+  const revisions = new ReviewRows();
+  const index = await canReadIndex(sessionIndex)
+    ? await readCodexSessionIndex(sessionIndex, revisions)
     : { titles: new Map<string, string>(), disabledReason: undefined };
   const titles = index.titles;
   const seeds = new Map<string, CodexSeed>();
-  let indexDisabledReason = index.disabledReason;
-  if (indexDisabledReason) warnings.push(indexDisabledReason);
+  indexDisabledReason ??= index.disabledReason;
+  if (index.disabledReason) warnings.push(index.disabledReason);
   for (const [id, title] of titles) {
     try {
       assertConversationId(id);
@@ -201,12 +254,12 @@ async function discoverCodex(
     }
   }
 
-  if (await isNormalCodexFile(root, stateDatabase, warnings)) {
+  if (await canReadIndex(stateDatabase)) {
     try {
       await withPrivateReadDatabase(home, root, stateDatabase, async (database) => {
         if (tableExists(database, "threads")) {
-          const rows = database.prepare("SELECT * FROM threads").all() as Array<Record<string, unknown>>;
-          for (const row of rows) {
+          const fields = codexListFields(columnNames(database, "threads"), "state");
+          for (const row of database.prepare(`SELECT ${fields} FROM threads`).iterate()) {
             try {
               const id = firstString(row, ["id", "thread_id"]);
               if (!id) continue;
@@ -236,17 +289,16 @@ async function discoverCodex(
   }
 
   for (const appDatabase of [metadata.appDatabase, metadata.devAppDatabase]) {
-    if (!appDatabase || !await isNormalCodexFile(root, appDatabase, warnings)) continue;
+    if (!appDatabase || !await canReadIndex(appDatabase)) continue;
     try {
       await withPrivateReadDatabase(home, root, appDatabase, (database) => {
         for (const table of ["local_thread_catalog", "thread_timeline_ledger", "local_thread_catalog_scan_entries", "live_visualization_suggestions"]) {
           if (!tableExists(database, table)) continue;
           const columns = columnNames(database, table);
           if (!columns.has("thread_id")) throw new Error(`Codex ${table} is missing a complete thread_id column.`);
-          const query = columns.has("host_id")
-            ? `SELECT * FROM "${table}" WHERE host_id = 'local' OR host_id LIKE 'local:%'`
-            : `SELECT * FROM "${table}"`;
-          for (const row of database.prepare(query).all()) {
+          const scope = columns.has("host_id") ? ` WHERE ${codexLocalHostSql("host_id")}` : "";
+          const query = `SELECT ${codexListFields(columns, "app")} FROM "${table}"${scope}`;
+          for (const row of database.prepare(query).iterate()) {
             if (typeof row.thread_id !== "string") throw new Error(`Codex ${table}.thread_id must be a string.`);
             assertConversationId(row.thread_id);
             const seed = getCodexSeed(seeds, row.thread_id, titles.get(row.thread_id) ?? firstString(row, ["title", "thread_name"]) ?? row.thread_id);
@@ -261,26 +313,18 @@ async function discoverCodex(
     }
   }
 
-  if (metadata.historyFile && await isNormalCodexFile(root, metadata.historyFile, warnings)) {
+  if (metadata.historyFile && await canReadIndex(metadata.historyFile)) {
     try {
-      for await (const { line } of readJsonlLines(metadata.historyFile)) {
-        if (!line.trim()) continue;
-        try {
-          const row: unknown = JSON.parse(line);
-          if (!isRecord(row)) continue;
-          const id = codexJsonlId(row, "history");
-          const seed = getCodexSeed(seeds, id, firstString(row, ["display", "text"]) ?? id);
-          seed.updatedAt ??= firstDate(row, ["timestamp", "updated_at", "created_at"]);
-        } catch (error) {
-          warnings.push(`Codex: cannot validate history record: ${toError(error).message}`);
-        }
-      }
+      await readJsonlForDiscovery(metadata.historyFile, "Codex", (row) => {
+        const id = codexJsonlId(row, "history");
+        revisions.add(id, "history", row);
+        const seed = getCodexSeed(seeds, id, firstString(row, ["display", "text"]) ?? id);
+        seed.updatedAt ??= firstDate(row, ["timestamp", "updated_at", "created_at"]);
+      });
     } catch (error) {
       const reason = `Codex history metadata cannot be completely read; deletion disabled: ${toError(error).message}`;
       warnings.push(`Codex: ${reason}`);
       indexDisabledReason ??= reason;
-      // 未完成讀取時，不能將已讀取的部分索引當成完整刪除範圍。
-      for (const seed of seeds.values()) seed.disabledReason ??= reason;
     }
   }
 
@@ -302,10 +346,13 @@ async function discoverCodex(
       seed.workspace ??= info.workspace;
     }
   }
-  const residual = await readCodexResidualIds(home, metadata, { includeMemories });
+  const memories = includeMemories ? new ReviewRows() : undefined;
+  const residual = await readCodexResidualIds(home, metadata, { includeMemories, revisions, memories });
   warnings.push(...residual.warnings);
   for (const id of residual.ids) getCodexSeed(seeds, id, titles.get(id) ?? id);
   const artifactIndex = await indexCodexArtifacts(root, [...seeds.keys()], warnings, walkBudget);
+  // 每筆對話至少會消耗一個項目，先拒絕必定超出上限的清單，再展開多個候選路徑。
+  if (seeds.size + walkBudget.entries > PATH_WALK_LIMITS.entries) throw new PathResourceLimitError(root);
   const artifactCandidates = [...seeds.values()].flatMap((seed) => [...new Set([
     path.join(root, "generated_images", seed.id),
     path.join(root, "visualizations", seed.id),
@@ -333,6 +380,8 @@ async function discoverCodex(
       providerId: "codex",
       providerName: getProviderName("codex"),
       id: seed.id,
+      revision: revisions.digest(seed.id),
+      memoryRevision: memories?.digest(seed.id),
       title: seed.title,
       updatedAt: seed.updatedAt,
       workspace: seed.workspace,
@@ -346,15 +395,16 @@ async function discoverCodex(
 }
 
 async function discoverCopilot(home: string, warnings: string[], walkBudget: PathWalkBudget): Promise<Candidate[]> {
-  const root = path.join(home, ".copilot", "session-state");
-  const sessionStoreDatabase = path.join(home, ".copilot", "session-store.db");
-  const rootCheck = await validateExactStoragePath(root, path.join(home, ".copilot"), ["session-state"], "directory");
+  const copilot = providerRoot(home, "copilot");
+  const root = path.join(copilot, "session-state");
+  const sessionStoreDatabase = path.join(copilot, "session-store.db");
+  const rootCheck = await validateExactStoragePath(root, copilot, ["session-state"], "directory");
   if (rootCheck.status === "invalid") {
     warnings.push(`GitHub Copilot CLI: refusing a symbolic link or unverified storage root: ${rootCheck.reason}`);
     return [];
   }
   const storeCheck = await validateExactStoragePath(
-    sessionStoreDatabase, path.join(home, ".copilot"), ["session-store.db"], "file"
+    sessionStoreDatabase, copilot, ["session-store.db"], "file"
   );
   const metadataDisabledReason = storeCheck.status === "invalid"
     ? `Copilot session-store failed safety validation: ${storeCheck.reason}`
@@ -385,11 +435,13 @@ async function discoverCopilot(home: string, warnings: string[], walkBudget: Pat
       if (safeDirectory) {
         const workspaceFile = path.join(directory, "workspace.yaml");
         const workspaceCheck = await validateExactStoragePath(
-          workspaceFile, path.join(home, ".copilot"), ["session-state", entry.name, "workspace.yaml"], "file"
+          workspaceFile, copilot, ["session-state", entry.name, "workspace.yaml"], "file"
         );
         if (workspaceCheck.status === "valid") {
-          workspace = /^\s*(?:cwd|workspace):\s*["']?(.+?)["']?\s*$/m
-            .exec(await fs.readFile(workspaceCheck.path, "utf8"))?.[1];
+          const text = await readMetadataText(workspaceCheck.path, "Copilot workspace");
+          // 只取同一列的值，空欄位不能把下一列設定當成工作目錄。
+          const value = /^[ \t]*(?:cwd|workspace):[ \t]*(\S.*)$/m.exec(text)?.[1]?.trim();
+          workspace = value?.replace(/^(["'])(.*)\1$/, "$2") || undefined;
         } else if (workspaceCheck.status === "invalid") {
           disabledReason ??= `Copilot workspace metadata failed safety validation: ${workspaceCheck.reason}`;
         }
@@ -431,12 +483,12 @@ async function discoverCopilot(home: string, warnings: string[], walkBudget: Pat
   }
   if (storeCheck.status === "valid") {
     try {
-      await withPrivateReadDatabase(home, path.join(home, ".copilot"), storeCheck.path, (database) => {
+      await withPrivateReadDatabase(home, copilot, storeCheck.path, (database) => {
         const columns = columnNames(database, "sessions");
         const column = ["session_id", "sessionId", "id"].find((name) => columns.has(name));
         if (!column) throw new Error("Unsupported Copilot sessions schema: missing a complete session ID column.");
         const known = new Set(candidates.map((item) => item.id));
-        for (const row of database.prepare(`SELECT "${column}" AS id FROM sessions`).all()) {
+        for (const row of database.prepare(`SELECT "${column}" AS id FROM sessions`).iterate()) {
           if (typeof row.id !== "string") throw new Error("Copilot session ID must be a string.");
           assertConversationId(row.id);
           if (known.has(row.id)) continue;
@@ -448,6 +500,8 @@ async function discoverCopilot(home: string, warnings: string[], walkBudget: Pat
             warnings: ["Only local copies and local session store indexes are deleted; remote GitHub copies are unaffected."]
           });
         }
+        const versions = copilotRevisions(database);
+        for (const item of candidates) item.revision = versions.digest(item.id);
       });
     } catch (error) {
       const reason = `Cannot fully read Copilot session store: ${toError(error).message}`;
@@ -458,9 +512,32 @@ async function discoverCopilot(home: string, warnings: string[], walkBudget: Pat
   return candidates;
 }
 
-async function discoverOpenCode(home: string): Promise<Candidate[]> {
+async function discoverOpenCode(home: string, budget: PathWalkBudget): Promise<Candidate[]> {
   const sessions = await readOpenCodeSessions(home);
+  // 只走訪一次差異檔目錄，不為每筆沒有差異檔的對話重複查詢。
+  const root = providerRoot(home, "opencode");
+  const parts = ["storage", "session_diff"];
+  const diffs = new Map<string, string>();
+  const directory = await validateExactStoragePath(path.join(root, ...parts), root, parts, "directory");
+  if (directory.status === "invalid") throw new Error(directory.reason);
+  if (directory.status === "valid") {
+    const ids = new Set(sessions.map((session) => session.id));
+    for await (const entry of readDirectoryBounded(directory.path, budget)) {
+      if (!entry.name.endsWith(".json")) continue;
+      const id = entry.name.slice(0, -5);
+      if (!ids.has(id)) continue;
+      if (!entry.isFile()) {
+        diffs.set(id, "invalid");
+        continue;
+      }
+      const file = path.join(directory.path, entry.name);
+      const snapshot = await getPathSnapshot(file, { fileOnly: true, review: true, budget });
+      if (!snapshot) throw new Error("OpenCode diff changed during discovery; refresh the list.");
+      diffs.set(id, fileVersion(snapshot.identity));
+    }
+  }
   return sessions.map((session): Candidate => ({
+    revision: session.revision, diffVersion: diffs.get(session.id),
     providerId: "opencode", providerName: getProviderName("opencode"),
     id: session.id, parentId: session.parentId, title: session.title,
     updatedAt: asIso(session.updated), workspace: session.directory,
@@ -471,8 +548,9 @@ async function discoverOpenCode(home: string): Promise<Candidate[]> {
 }
 
 async function discoverGrok(home: string, warnings: string[], walkBudget: PathWalkBudget): Promise<Candidate[]> {
-  const root = path.join(home, ".grok", "sessions");
-  const rootCheck = await validateExactStoragePath(root, path.join(home, ".grok"), ["sessions"], "directory");
+  const grok = providerRoot(home, "grok");
+  const root = path.join(grok, "sessions");
+  const rootCheck = await validateExactStoragePath(root, grok, ["sessions"], "directory");
   if (rootCheck.status === "missing") return [];
   if (rootCheck.status === "invalid") {
     warnings.push(`Grok Build CLI: refusing a symbolic link or unverified storage root: ${rootCheck.reason}`);
@@ -480,12 +558,18 @@ async function discoverGrok(home: string, warnings: string[], walkBudget: PathWa
   }
   const candidates: Candidate[] = [];
   const locations = new Map<string, string[]>();
+  let childValidationIssue: string | undefined;
   for await (const group of readDirectoryBounded(rootCheck.path, walkBudget)) {
+    if (group.isSymbolicLink()) {
+      childValidationIssue ??= `Grok working directory contains a symbolic link: ${path.join(root, group.name)}`;
+      continue;
+    }
     if (!group.isDirectory()) continue;
     const groupPath = path.join(root, group.name);
-    const groupCheck = await validateExactStoragePath(groupPath, path.join(home, ".grok"), ["sessions", group.name], "directory");
+    const groupCheck = await validateExactStoragePath(groupPath, grok, ["sessions", group.name], "directory");
     if (groupCheck.status !== "valid") {
       warnings.push(`Grok Build CLI: skipping storage group ${groupPath} that failed validation`);
+      childValidationIssue ??= `Grok working directory cannot be validated: ${groupPath}`;
       continue;
     }
     for await (const session of readDirectoryBounded(groupCheck.path, walkBudget, 1)) {
@@ -500,26 +584,15 @@ async function discoverGrok(home: string, warnings: string[], walkBudget: PathWa
         disabledReason = `Grok session is a symbolic link; deletion disabled: ${directory}`;
       } else {
         const sessionCheck = await validateExactStoragePath(
-          directory, path.join(home, ".grok"), ["sessions", group.name, session.name], "directory"
+          directory, grok, ["sessions", group.name, session.name], "directory"
         );
         if (sessionCheck.status === "valid") {
           safeDirectory = directory;
-          const summaryCheck = await validateExactStoragePath(
-            summaryFile, path.join(home, ".grok"), ["sessions", group.name, session.name, "summary.json"], "file"
-          );
-          if (summaryCheck.status === "valid") {
-            try {
-              const parsed: unknown = JSON.parse(await readMetadataText(summaryCheck.path));
-              if (isRecord(parsed)) {
-                summary = parsed;
-                assertGrokSummaryOwnership(parsed);
-              }
-              else disabledReason = `Unrecognized Grok session summary: ${summaryFile}`;
-            } catch (error) {
-              disabledReason = `Cannot read Grok session summary: ${summaryFile}: ${toError(error).message}`;
-            }
-          } else if (summaryCheck.status === "invalid") {
-            disabledReason = `Grok session summary failed safety validation: ${summaryCheck.reason}`;
+          try {
+            summary = await readGrokSummary(grok, ["sessions", group.name, session.name]);
+            assertGrokSummaryOwnership(summary);
+          } catch (error) {
+            disabledReason = `Cannot validate Grok session summary: ${summaryFile}: ${toError(error).message}`;
           }
           updatedAt = (await fs.lstat(safeDirectory)).mtime.toISOString();
         } else {
@@ -528,6 +601,7 @@ async function discoverGrok(home: string, warnings: string[], walkBudget: PathWa
             : `Grok session path disappeared before validation: ${directory}`;
         }
       }
+      childValidationIssue ??= disabledReason;
       const info = isRecord(summary.info) ? summary.info : {};
       const id = firstString(info, ["id", "session_id"]) ?? session.name;
       try {
@@ -561,48 +635,37 @@ async function discoverGrok(home: string, warnings: string[], walkBudget: PathWa
     warnings.push(`Grok Build CLI: conversation ${id} disabled: ${reason}`);
     duplicateReasons.set(id, reason);
   }
+  // 刪除預檢會遍歷所有群組，任一摘要無法驗證時就無法排除未知的子對話。
+  const childReason = childValidationIssue
+    ? `Grok child conversations cannot be validated; deletion disabled: ${childValidationIssue}`
+    : undefined;
+  if (childReason) warnings.push(`Grok Build CLI: ${childReason}`);
   for (const candidate of candidates) {
     const reason = duplicateReasons.get(candidate.id);
-    if (!reason) continue;
-    candidate.disabledReason ??= reason;
-    candidate.warnings = [...candidate.warnings ?? [], reason];
+    candidate.disabledReason ??= reason ?? childReason;
+    if (reason) candidate.warnings = [...candidate.warnings ?? [], reason];
   }
   return candidates;
 }
 
-async function readCodexSessionIndex(file: string): Promise<{
+async function readCodexSessionIndex(file: string, revisions: ReviewRows): Promise<{
   titles: Map<string, string>;
   disabledReason?: string;
 }> {
   const titles = new Map<string, string>();
-  let disabledReason: string | undefined;
-  if (!(await pathExists(file))) return { titles };
   try {
-    for await (const { index, line } of readJsonlLines(file)) {
-      if (!line.trim()) continue;
-      try {
-        let row: unknown;
-        try { row = JSON.parse(line); }
-        catch { throw new Error(`Invalid JSONL at line ${index}.`); }
-        if (!isRecord(row)) throw new Error(`Line ${index} must be an object.`);
-        const id = codexJsonlId(row, "index");
-        titles.set(id, asString(row.thread_name) ?? id);
-      } catch (error) {
-        // 保留可驗證的清單，但索引不完整時拒絕刪除。
-        disabledReason ??= `Codex session index format or conversation IDs cannot be fully validated; deletion disabled: ${toError(error).message}`;
-      }
-    }
+    await readJsonlForDiscovery(file, "Codex", (row) => {
+      const id = codexJsonlId(row, "index");
+      revisions.add(id, "index", row);
+      titles.set(id, asString(row.thread_name) ?? id);
+    });
+    return { titles };
   } catch (error) {
-    disabledReason ??= `Codex session index resource limit or read error; deletion disabled: ${toError(error).message}`;
+    return {
+      titles,
+      disabledReason: `Codex session index format or conversation IDs cannot be fully validated; deletion disabled: ${toError(error).message}`
+    };
   }
-  return { titles, disabledReason };
-}
-
-async function isNormalCodexFile(root: string, file: string, warnings: string[]): Promise<boolean> {
-  const parts = path.relative(path.resolve(root), path.resolve(file)).split(path.sep);
-  const check = await validateExactStoragePath(file, root, parts, "file");
-  if (check.status === "invalid") warnings.push(`Codex: skipping file ${file} that failed safety validation: ${check.reason}`);
-  return check.status === "valid";
 }
 
 async function walkCodexRollouts(

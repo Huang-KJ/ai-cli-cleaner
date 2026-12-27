@@ -4,11 +4,31 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readArtifact } from "../lib/artifact.cjs";
 import native from "../lib/native-helper.cjs";
 import claims from "../lib/claim-helper.cjs";
 import version from "../lib/version.cjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
+export function readReleaseArtifact(file) {
+  const limit = path.basename(file) === "SHA256SUMS" ? 4096 : 64 * 1024 * 1024;
+  return readArtifact(file, limit, { invalid: `Invalid release artifact type or size: ${file}` });
+}
+
+export function sha256(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function checksumLine(filename, digest) {
+  return `${digest}  ${filename}\n`;
+}
+
+export function assertReleaseChecksum(filename, archive, checksums) {
+  if (checksums !== checksumLine(filename, sha256(archive))) {
+    throw new Error("The release archive does not match SHA256SUMS.");
+  }
+}
 
 export function validateReleaseMetadata(pkg, lock, tag) {
   const parsed = version.parseVersion(pkg?.version);
@@ -76,11 +96,9 @@ async function main() {
     run("npm", ["pack", "--ignore-scripts", "--pack-destination", stage]);
     const filename = release.filename;
     const archive = path.join(stage, filename);
-    const archiveStat = await fs.lstat(archive);
-    if (!archiveStat.isFile() || archiveStat.isSymbolicLink()) throw new Error("npm did not create the expected package archive.");
-    const digest = createHash("sha256").update(await fs.readFile(archive)).digest("hex");
+    const digest = sha256(readReleaseArtifact(archive));
     const checksum = path.join(stage, "SHA256SUMS");
-    await fs.writeFile(checksum, `${digest}  ${filename}\n`, { flag: "wx" });
+    await fs.writeFile(checksum, checksumLine(filename, digest), { flag: "wx" });
     const destinations = [path.join(output, filename), path.join(output, "SHA256SUMS")];
     const previous = [];
     for (const file of destinations) {

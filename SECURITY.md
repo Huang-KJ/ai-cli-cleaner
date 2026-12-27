@@ -22,9 +22,11 @@ Cleanup and recovery data remain local. Operation journals contain paths and IDs
 
 ## Dependency policy
 
+The CLI requires patched [Node.js LTS versions](docs/compatibility.md#runtime-and-architecture) before processing agent data, reading recovery records, or querying the registry. If your installation predates these requirements, check the active runtime with `node --version` and update it before running the cleaner.
+
 Review dependency alerts alongside the lockfile audit; an empty alert list does not replace release checks.
 
-`scripts/audit-dependencies.cjs` has no advisory exceptions. Any high/critical advisory, invalid report, or failed audit blocks the check. The [dependency workflow](.github/workflows/dependency-audit.yml) runs scheduled and manual checks. Consult its results for the revision under review. A passing audit does not establish that the project or its dependencies are vulnerability-free.
+`scripts/audit-dependencies.cjs` has no advisory exceptions. Any high/critical advisory, invalid report, or failed audit blocks the check. The [dependency workflow](https://github.com/Huang-KJ/ai-cli-cleaner/blob/main/.github/workflows/dependency-audit.yml) runs scheduled and manual checks. Consult its results for the revision under review. A passing audit does not establish that the project or its dependencies are vulnerability-free.
 
 The macOS release bundles the native Trash binary, its complete MIT license, and [provenance](vendor/provenance.json). `lib/native-helper.cjs` verifies the pinned local artifact before use. Ordinary `npm audit` does not cover that binary and cannot replace native-source or security review. The weekly dependency workflow checks pinned upstream source and hashes; maintainers must also review current upstream security notices, release notes, and version differences. Native updates require Trash and release-package validation as described in [development](CONTRIBUTING.md).
 

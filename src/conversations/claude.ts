@@ -1,13 +1,14 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { providerRoot } from "../cleaners/roots.js";
 import { getCanonicalPath, readDirectoryBounded, type PathWalkBudget } from "../fs/paths.js";
 import type { ConversationDiscovery } from "./types.js";
 
-export const CLAUDE_SELECTED_REFUSAL = "Claude Code selected deletion is not supported because transcripts, prompt history, and related state use shared internal formats. Use clean --target claude for full cleanup.";
+export const CLAUDE_SELECTED_REFUSAL = "Claude Code selected deletion is not supported because transcripts, prompt history, and related state use shared internal formats. Preview full cleanup with ai-cleaner clean --target claude --dry-run.";
 
 // 僅列出已知檔名，不解析會隨版本變動的私人逐字稿格式。
 export async function discoverClaudeConversations(home: string, budget: PathWalkBudget): Promise<ConversationDiscovery> {
-  const root = path.join(home, ".claude");
+  const root = providerRoot(home, "claude");
   const projects = path.join(root, "projects");
   const canonicalHome = await getCanonicalPath(home);
   const conversations: ConversationDiscovery["conversations"] = [];

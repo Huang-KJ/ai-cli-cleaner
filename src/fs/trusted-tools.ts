@@ -8,6 +8,12 @@ const execute = promisify(execFile);
 
 export const systemTools = { ps: "/bin/ps", lsof: "/usr/sbin/lsof" } as const;
 
+// 行程已結束或無權檢視時可略過；其他錯誤必須向上回報。
+export function isSkippableProcError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ESRCH" || code === "EACCES" || code === "EPERM";
+}
+
 export function toolEnvironment(platform: string = process.platform): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C", HOME: userInfo().homedir };
   // FreeDesktop 垃圾桶位置取決於 XDG_DATA_HOME；規格只接受絕對路徑。

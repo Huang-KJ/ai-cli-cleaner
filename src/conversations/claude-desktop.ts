@@ -5,6 +5,7 @@ import type { ScanEntry } from "../cleaners/types.js";
 import { assertDefaultDataRoots } from "../cleaners/manifests.js";
 import { createPathWalkBudget } from "../fs/paths.js";
 import { discoverClaudeConversations } from "./claude.js";
+import { isRecord, parseMetadataJson } from "../fs/json.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_RECORD_BYTES = 1024 * 1024;
@@ -71,10 +72,6 @@ function storesFor(home: string): DesktopStore[] {
     const userData = path.join(home, "Library", "Application Support", name);
     return { name, userData, root: path.join(userData, "claude-code-sessions") };
   });
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function validateRecord(value: unknown, filenameId: string, file: string): SessionRecord {
@@ -246,7 +243,7 @@ async function readSessionFile(
   let value: unknown;
   try {
     const decoded = new TextDecoder("utf-8", { fatal: true }).decode(contents!);
-    value = JSON.parse(decoded);
+    value = parseMetadataJson(decoded, "Claude Desktop session metadata", file);
   }
   catch { throw new Error(`Invalid Claude Desktop session metadata JSON; cleanup stopped: ${file}`); }
   const record = validateRecord(value, filenameId, file);

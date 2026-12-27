@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readProcProcesses } from "../src/fs/agent-processes.js";
 import {
+  assertLinuxClaimMounts,
   findOpenPaths,
   getLsofFailureResult,
   parseLsofOutput,
@@ -68,6 +69,28 @@ describe("open file detection", () => {
     expect(result.openPaths).toEqual([file, openChild]);
     expect(runner).toHaveBeenCalledWith(["-nP", "-Fn", "--", file]);
     expect(runner).toHaveBeenCalledWith(["-nP", "-Fn", "+D", directory]);
+  });
+
+  it("deduplicates inputs, skips missing paths, and treats a directory link as a file", async () => {
+    const root = await fixtureTemp(path.join(tmpdir(), "ai-cli-cleaner-open-"));
+    tempDirectories.push(root);
+    const directory = path.join(root, "sessions");
+    const file = path.join(root, "state.db");
+    const link = path.join(root, "sessions-link");
+    const missing = path.join(root, "missing");
+    await mkdir(directory);
+    await writeFile(file, "db");
+    await symlink(directory, link);
+    const runner = vi.fn(async () => ({ supported: true, stdout: "" }));
+
+    await expect(findOpenPaths([directory, file, link, file, missing, directory], "darwin", runner))
+      .resolves.toEqual({ supported: true, openPaths: [] });
+    expect(runner.mock.calls).toEqual([
+      [["-nP", "-Fn", "--", file, link]],
+      [["-nP", "-Fn", "+D", directory]]
+    ]);
+    await expect(findOpenPaths([missing, missing], "linux", undefined, path.join(root, "absent-proc")))
+      .resolves.toEqual({ supported: true, openPaths: [] });
   });
 
   it("does not mistake lsof errors for an empty open-file result", () => {
@@ -179,6 +202,23 @@ describe("Linux procfs open file detection", () => {
     await writeFile(mountinfo, "1 0 8:1 / / rw - ext4 /dev/root rw\n");
     return { root, data, proc, canonicalData, addProcess, mountinfo };
   }
+
+  it("rejects Linux claims across bind mounts and parents containing a mount point", async () => {
+    const { proc, mountinfo } = await procFixture();
+    await writeFile(mountinfo, [
+      "1 0 8:1 / / rw - ext4 /dev/root rw",
+      "2 1 8:1 /original /user/my\\040sessions rw - ext4 /dev/root rw",
+      "3 2 8:1 /other /user/my\\040sessions/nested rw - ext4 /dev/root rw"
+    ].join("\n") + "\n");
+    const recovery = "/user/.ai-cli-cleaner/recovery";
+    await expect(assertLinuxClaimMounts(recovery, ["/user/my sessions/log"], proc)).rejects.toThrow(/same filesystem/i);
+    await expect(assertLinuxClaimMounts(recovery, ["/user"], proc)).rejects.toThrow(/mount point/i);
+    await expect(assertLinuxClaimMounts("/user/my sessions/recovery", ["/user/my sessions"], proc)).rejects.toThrow(/mount point/i);
+    await expect(assertLinuxClaimMounts(recovery, ["/user/my sessions-old"], proc)).resolves.toBeUndefined();
+    await expect(assertLinuxClaimMounts("/user/my sessions/recovery", ["/user/my sessions/log"], proc)).resolves.toBeUndefined();
+    await writeFile(mountinfo, "invalid\n");
+    await expect(assertLinuxClaimMounts(recovery, ["/user/other"], proc)).rejects.toThrow(/mount information/i);
+  });
 
   it("reports the caller's file path when a descriptor uses the canonical path", async () => {
     const { data, proc, canonicalData, addProcess } = await procFixture();

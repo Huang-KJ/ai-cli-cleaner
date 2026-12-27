@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanEntries } from "../src/cleaners/clean.js";
+import { cleanEntries, cleanupError } from "../src/cleaners/clean.js";
 import type { CleanerManifest, ScanEntry } from "../src/cleaners/types.js";
 import { findOpenPaths } from "../src/fs/open-files.js";
 import * as paths from "../src/fs/paths.js";
@@ -23,6 +23,45 @@ afterEach(async () => {
 });
 
 describe("cleanEntries safety branches", () => {
+  it("preserves error order, scope-specific scan fallbacks and partial movement", () => {
+    const entry: ScanEntry = { path: "/fixture/file", providerId: "grok", providerName: "Grok",
+      pattern: "~/.grok/sessions", exists: true, sizeBytes: 1 };
+    const result = {
+      deleted: [entry],
+      failures: [{ entry, error: new Error("move failed") }],
+      scanErrors: [{ ...entry, error: new Error("scan failed") }, { ...entry, path: "/fixture/missing" }]
+    };
+    expect(cleanupError(result, "selected")?.message).toBe("move failed; scan failed; Cannot scan /fixture/missing");
+    expect(cleanupError(result, "bulk")?.message).toBe("move failed\nscan failed");
+    expect(result.deleted).toEqual([entry]);
+    expect(cleanupError({ ...result, failures: [], scanErrors: [] }, "selected")).toBeUndefined();
+  });
+
+  it.each(["before intent", "during helper"] as const)(
+    "does not report a missing source as trashed after a journaled error %s", async (stage) => {
+      const home = await makeHome();
+      const file = path.join(home, ".fixture", "index.json");
+      const elsewhere = path.join(home, "elsewhere");
+      await mkdir(path.dirname(file));
+      await writeFile(file, "preserved");
+      const entry = await scanEntry(home, "~/.fixture/index.json");
+      const move = vi.fn(async () => {
+        await rename(file, elsewhere);
+        throw new Error("Interrupted during movement");
+      });
+      const journaled = wrapOperationTrash(move);
+      const result = await withOperation({ home, kind: "clean", target: ["codex"] }, () =>
+        cleanEntries([entry], { checkOpenPaths: closed, trash: async (files, expected) => {
+          if (stage === "before intent") await rename(file, elsewhere);
+          await journaled(files, expected);
+        } }));
+      expect(result.deleted).toEqual([]);
+      expect(result.failures).toHaveLength(1);
+      expect(move).toHaveBeenCalledTimes(stage === "before intent" ? 0 : 1);
+      expect((await listOperations(home))[0]?.status).toBe(stage === "before intent" ? "failed" : "partial");
+      expect(await readFile(elsewhere, "utf8")).toBe("preserved");
+    });
+
   it("does not count a moved file twice when a later post-move check fails", async () => {
     const home = await makeHome();
     const database = path.join(home, ".fixture", "state.sqlite");

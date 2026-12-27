@@ -1,4 +1,5 @@
-export type ProviderId = "codex" | "copilot" | "antigravity" | "opencode" | "grok" | "claude";
+import type { ProviderId } from "./roots.js";
+export type { ProviderId };
 
 export interface CleanerManifest {
   id: ProviderId;
@@ -6,6 +7,8 @@ export interface CleanerManifest {
   deletePatterns: string[];
   // 這些清理目標必須是一般檔案，不能把同名目錄整批搬走。
   fileOnlyPatterns?: string[];
+  // 預覽與搬移前都須比對內容的索引檔案。
+  contentCheckPatterns?: string[];
   // 明確選擇包含記憶時，才合併這些清理路徑。
   memoryDeletePatterns?: string[];
   // 保留每個專案的指定子目錄，僅清理其餘直接子項。
@@ -22,6 +25,7 @@ export interface ScanEntry {
   exists: boolean;
   sizeBytes: number;
   identity?: ScanPathIdentity;
+  contentDigest?: string;
   preservationGuards?: PreservationGuard[];
   sqliteGroup?: {
     basePath: string;
@@ -41,10 +45,12 @@ export interface ScanPathIdentity {
   device: number;
   inode: number;
   modifiedMs: number;
+  changedMs?: number;
   sizeBytes: number;
   kind: "directory" | "file" | "symlink" | "other";
   canonicalPath?: string;
   treeFingerprint?: string;
+  reviewDigest?: string;
 }
 
 export interface CleanFailure {

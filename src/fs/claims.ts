@@ -4,10 +4,11 @@ import { createRequire } from "node:module";
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { privateDirectory, readPrivateFile } from "../recovery/storage.js";
+import { claimSlotNames, privateDirectory, readPrivateFile } from "../recovery/storage.js";
 import { recordPathClaim } from "../recovery/operations.js";
 import { containsPath } from "./paths.js";
 import { toolEnvironment, trustedToolPath } from "./trusted-tools.js";
+import { parseMetadataJson } from "./json.js";
 
 export interface ClaimIdentity {
   device: number;
@@ -127,7 +128,8 @@ export async function claimPaths(
       }
     }
     capture(parent, anchors, privateRoot);
-    const slot = `${String(index).padStart(3, "0")}-${path.basename(source)}`;
+    const { full, shortPrefix } = claimSlotNames(index, source);
+    const slot = shortPrefix ? shortPrefix + randomUUID() : full;
     if (target.identity) mapped.set(target.path, path.join(directory, "original", slot));
     return { source, slot, ...(target.identity ? { identity: encode(target.identity) } : {}),
       ...(missingLeaf ? { missingParent: parent, missingLeaf } : {}) };
@@ -137,7 +139,8 @@ export async function claimPaths(
   catch (error) {
     let metadataChanged = true;
     try {
-      const record = JSON.parse((await readPrivateFile(canonical, path.join(directory, "claim.json"))).toString("utf8")) as { state?: string };
+      const contents = await readPrivateFile(canonical, path.join(directory, "claim.json"));
+      const record = parseMetadataJson(contents.toString("utf8"), "claim recovery record") as { state?: string };
       metadataChanged = record.state !== "restored";
     } catch (inspectionError) {
       if ((inspectionError as NodeJS.ErrnoException).code === "ENOENT") metadataChanged = false;

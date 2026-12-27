@@ -1,8 +1,10 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { assertJsonRewritable, readMetadataText } from "./metadata-json.js";
+import { providerRoot } from "../cleaners/roots.js";
+import { isRecord } from "../fs/json.js";
+import { assertJsonRewritable, parseMetadataJson, readMetadataText } from "./metadata-json.js";
 import { DatabaseSync } from "node:sqlite";
-import { columnNames, protectSqliteRows, tableNames, withSqliteTransaction } from "./sqlite.js";
+import { checkpointWal, columnNames, protectSqliteRows, tableNames, withSqliteTransaction } from "./sqlite.js";
 import { createPathWalkBudget, getCanonicalPath, pathExists, readDirectoryBounded, type PathWalkBudget } from "../fs/paths.js";
 import {
   assertMetadataInventoryUnchanged, atomicRewrite, createMetadataInventory,
@@ -21,7 +23,7 @@ async function validateGrokConversation(
     throw new Error("Grok requires exactly one verifiable session directory.");
   }
   assertConversationId(conversation.id);
-  const root = path.join(home, ".grok");
+  const root = providerRoot(home, "grok");
   const directory = conversation.dataPaths[0]!;
   const parts = path.relative(root, directory).split(path.sep);
   if (!path.isAbsolute(directory) || parts.length !== 3 || parts[0] !== "sessions") {
@@ -30,7 +32,8 @@ async function validateGrokConversation(
   for (const part of parts) assertConversationId(part);
   const check = await validateExactStoragePath(directory, root, parts, "directory");
   if (check.status !== "valid") throw new Error(check.status === "invalid" ? check.reason : "The Grok session no longer exists.");
-  const summary = await readSummary(root, parts);
+  const summary = await readGrokSummary(root, parts);
+  assertGrokSummaryOwnership(summary);
   const info = isRecord(summary.info) ? summary.info : {};
   const id = typeof info.id === "string" ? info.id : typeof info.session_id === "string" ? info.session_id : parts[2];
   if (id !== conversation.id) throw new Error("Grok summary ID does not match the selected conversation.");
@@ -42,7 +45,7 @@ async function validateGrokConversation(
 export async function prepareGrokDeletion(conversation: ConversationRecord, home: string, previewIds?: string[]): Promise<ProviderDeletionPlan> {
   const budget = createPathWalkBudget();
   const dataPaths = await validateGrokConversation(conversation, home, budget);
-  const root = path.join(home, ".grok");
+  const root = providerRoot(home, "grok");
   const search = path.join(root, "sessions", "session_search.sqlite");
   const active = path.join(root, "active_sessions.json");
   await assertNoPendingRegistry(root);
@@ -83,13 +86,14 @@ export async function prepareGrokDeletion(conversation: ConversationRecord, home
   };
 }
 
-async function readSummary(root: string, parts: string[]): Promise<Record<string, unknown>> {
+export async function readGrokSummary(root: string, parts: string[]): Promise<Record<string, unknown>> {
   const file = path.join(root, ...parts, "summary.json");
   const check = await validateExactStoragePath(file, root, [...parts, "summary.json"], "file");
-  if (check.status !== "valid") throw new Error(check.status === "invalid" ? check.reason : "Grok summary is missing; conversation ownership cannot be confirmed.");
-  const value: unknown = JSON.parse(await readMetadataText(file));
+  if (check.status !== "valid") {
+    throw new Error(check.status === "invalid" ? check.reason : "Grok summary is missing; conversation ownership cannot be confirmed.");
+  }
+  const value = parseMetadataJson(await readMetadataText(check.path), "Grok summary", check.path);
   if (!isRecord(value)) throw new Error("Unrecognized Grok summary format.");
-  assertGrokSummaryOwnership(value);
   return value;
 }
 
@@ -130,7 +134,8 @@ async function assertNoGrokChildren(
       if (child.isSymbolicLink()) throw new Error("Grok session contains a symbolic link; child conversations cannot be validated.");
       if (!child.isDirectory()) continue;
       if (path.join(groupCheck.path, child.name) === selectedPath) continue;
-      const summary = await readSummary(root, ["sessions", group.name, child.name]);
+      const summary = await readGrokSummary(root, ["sessions", group.name, child.name]);
+      assertGrokSummaryOwnership(summary);
       const info = isRecord(summary.info) ? summary.info : {};
       const childId = typeof info.id === "string" ? info.id
         : typeof info.session_id === "string" ? info.session_id : child.name;
@@ -142,7 +147,7 @@ async function assertNoGrokChildren(
 
 async function editActive(file: string, id: string, inventory?: MetadataInventory): Promise<void> {
   const source = await readMetadataText(file);
-  const rows: unknown = source.trim() ? JSON.parse(source) : [];
+  const rows = source.trim() ? parseMetadataJson(source, "Grok active sessions", file) : [];
   if (!Array.isArray(rows) || rows.some((row) => !isRecord(row) || typeof row.session_id !== "string" ||
     !Number.isInteger(row.pid) || Number(row.pid) <= 0 || typeof row.cwd !== "string" || typeof row.opened_at !== "string")) {
     throw new Error("Unsupported Grok active_sessions format.");
@@ -179,46 +184,40 @@ function editSearch(file: string, id: string): void {
       const triggers = database.prepare("SELECT name FROM sqlite_schema WHERE type='trigger'").all().map((row) => row.name);
       if (triggers.some((name) => !["session_docs_ai", "session_docs_ad", "session_docs_au"].includes(String(name))) ||
         !triggers.includes("session_docs_ad")) throw new Error("Grok search index triggers cannot be validated.");
-      if (["rowid", "_rowid_", "oid"].some((name) => columns.has(name))) {
+      if ([...columns].some((name) => /^(rowid|_rowid_|oid)$/i.test(name))) {
         throw new Error("Unsupported Grok search index row identity.");
       }
-      const read = database.prepare("SELECT rowid, * FROM session_docs ORDER BY rowid");
+      const read = database.prepare("SELECT rowid, session_id FROM session_docs ORDER BY rowid");
       read.setReadBigInts(true);
-      const rows = read.all();
-      const ids = new Set<string>();
-      for (const row of rows) {
+      const ids = new Map<string, bigint>();
+      for (const row of read.iterate()) {
+        if (typeof row.rowid !== "bigint") throw new Error("Unsupported Grok search index row identity.");
         if (typeof row.session_id !== "string" || !row.session_id || ids.has(row.session_id)) {
           throw new Error("Grok search index session IDs must be unique nonempty strings.");
         }
-        ids.add(row.session_id);
+        ids.set(row.session_id, row.rowid);
       }
-      // ID 以 JavaScript 精確比對，避免資料庫定序與型別親和性擴張刪除範圍。
+      // 共用檢查保護全部欄位及筆數。全文索引還依賴隱含的 rowid，另核對它與對話 ID 的配對。
       const assertRetained = protectSqliteRows(database, (table, row) =>
         table === "session_docs" && row.session_id === id,
       new Set(names.filter((name) => name.startsWith("session_docs_fts"))));
-      const retained = () => JSON.stringify(read.all().filter((row) => row.session_id !== id),
-        (_, value) => typeof value === "bigint" ? { sqliteInteger: String(value) } : value);
-      const before = retained();
-      const remove = database.prepare("DELETE FROM session_docs WHERE rowid = ?");
-      for (const row of rows) {
-        if (row.session_id === id) remove.run(row.rowid!);
-      }
-      if (read.all().some((row) => row.session_id === id)) {
-        throw new Error("The selected Grok conversation remains in the search index after deletion; cleanup cannot be completed.");
+      const selected = ids.get(id);
+      if (selected !== undefined) database.prepare("DELETE FROM session_docs WHERE rowid = ?").run(selected);
+      let changed = false;
+      for (const row of read.iterate()) {
+        if (row.session_id === id) {
+          throw new Error("The selected Grok conversation remains in the search index after deletion; cleanup cannot be completed.");
+        }
+        if (typeof row.session_id !== "string" || ids.get(row.session_id) !== row.rowid) changed = true;
       }
       assertRetained();
-      if (retained() !== before) throw new Error("Unselected Grok indexes changed.");
+      if (changed) throw new Error("Unselected Grok indexes changed.");
       database.exec("INSERT INTO session_docs_fts(session_docs_fts, rank) VALUES('integrity-check', 1)");
     });
-    const checkpoint = database.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
-    if (checkpoint && checkpoint.busy !== 0) throw new Error("Grok search index WAL is still in use; keep the recovery backups.");
+    checkpointWal(database, "Grok search index WAL is still in use; keep the recovery backups.");
   } finally {
     database.close();
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 async function assertNoPendingRegistry(root: string): Promise<void> {

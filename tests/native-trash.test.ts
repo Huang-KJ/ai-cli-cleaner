@@ -107,6 +107,26 @@ describe("OpenCode local Trash deletion", () => {
     expect(rows(setup.file).session).toEqual([]);
   });
 
+  it("blocks both ancestors in preview when the selected grandchild fails preflight", async () => {
+    const setup = await openCodeFixture(true);
+    const db = new DatabaseSync(setup.file);
+    try {
+      db.exec("INSERT INTO session VALUES ('leaf','retained','Leaf','/fixtures',789,'project',NULL)");
+    } finally { db.close(); }
+    await fs.mkdir(path.join(path.dirname(setup.diff), "leaf.json"));
+    const { conversations } = await discoverConversations(["opencode"], { home: setup.home });
+    const original = await fs.readFile(setup.file);
+    for (const dryRun of [true, false]) {
+      const result = await deleteConversations(conversations, { ...setup, dryRun });
+      expect(result.failures.map(({ conversation }) => conversation.id)).toEqual(["leaf", "retained", "selected"]);
+      expect(result.failures[0]?.error.message).toMatch(/regular file/);
+      expect(result.previewed).toEqual([]);
+      expect(result.deleted).toEqual([]);
+      expect(setup.trash).not.toHaveBeenCalled();
+      expect(await fs.readFile(setup.file)).toEqual(original);
+    }
+  });
+
   it.each(["unknown table", "unknown trigger", "inconsistent ownership"])("refuses %s before any Trash operation", async (kind) => {
     const setup = await openCodeFixture();
     const db = new DatabaseSync(setup.file);
@@ -223,6 +243,22 @@ describe("Grok local Trash deletion", () => {
     const all = await deleteConversations([selected, ...discovery.conversations.filter((item) => item.id !== "selected")], setup);
     expect(all.failures).toEqual([]);
     expect(all.deleted.map((item) => item.id)).toEqual(["retained", "selected"]);
+  });
+
+  it("blocks the parent in preview when its selected child has a running process", async () => {
+    const setup = await grokFixture(true);
+    const { conversations } = await discoverConversations(["grok"], { home: setup.home });
+    const active = JSON.stringify([{ session_id: "retained", pid: process.pid, cwd: "/fixtures", opened_at: "today" }]);
+    await fs.writeFile(setup.active, active);
+    for (const dryRun of [true, false]) {
+      const result = await deleteConversations(conversations, { ...setup, dryRun });
+      expect(result.failures.map(({ conversation }) => conversation.id)).toEqual(["retained", "selected"]);
+      expect(result.failures[0]?.error.message).toMatch(/running processes/);
+      expect(result.previewed).toEqual([]);
+      expect(result.deleted).toEqual([]);
+      expect(setup.trash).not.toHaveBeenCalled();
+      expect(await fs.readFile(setup.active, "utf8")).toBe(active);
+    }
   });
 
   it.each(["unknown search schema", "invalid active index", "active process", "wrong ownership", "symlink"])("refuses %s without moving files", async (kind) => {

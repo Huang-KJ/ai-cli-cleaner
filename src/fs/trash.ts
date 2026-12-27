@@ -28,7 +28,7 @@ export function systemTrashBinary(): string {
 export async function moveToSystemTrash(
   paths: string[],
   expected: ReadonlyMap<string, ClaimIdentity> | undefined,
-  options: { platform?: string; run?: TrashRunner } = {}
+  options: { platform?: string; run?: TrashRunner; temporary?: boolean } = {}
 ): Promise<void> {
   const platform = options.platform ?? process.platform;
   if (platform !== "darwin" && platform !== "linux") {
@@ -45,9 +45,12 @@ export async function moveToSystemTrash(
   }
   const temporary = realpathSync(tmpdir());
   const operationHome = currentOperationHome();
-  const home = operationHome && unique.every((file) => containsPath(operationHome, file)) ? operationHome
-    : unique.every((file) => containsPath(temporary, file)) ? temporary
-    : unique.every((file) => containsPath(tmpdir(), file)) ? tmpdir() : homedir();
+  const temporaryHome = unique.every((file) => containsPath(temporary, file)) ? temporary
+    : unique.every((file) => containsPath(tmpdir(), file)) ? tmpdir() : undefined;
+  // TMPDIR 可能是家目錄裡的獨立掛載點。只有清理私有暫存副本時優先採用暫存復原區。
+  const home = options.temporary && temporaryHome ? temporaryHome
+    : operationHome && unique.every((file) => containsPath(operationHome, file)) ? operationHome
+    : temporaryHome ?? homedir();
   const claim = await claimPaths(home, unique.map((file) => ({ path: file, identity: expected.get(file)! })));
   try {
     await runTrashBatches(binary, unique.map((file) => claim.files.get(file)!), options.run ?? ((helper, batch) => runTrash(helper, [...args, ...batch])));

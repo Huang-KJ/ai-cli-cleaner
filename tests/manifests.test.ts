@@ -7,6 +7,34 @@ import {
 } from "../src/cleaners/manifests.js";
 
 describe("AI Agent cleaner manifests", () => {
+  it.each([
+    ["grok", "GROK_HOME", "/test/.grok"],
+    ["opencode", "OPENCODE_DB", "/test/.local/share/opencode/opencode.db"]
+  ] as const)("limits %s overrides to the supported location", (id, name, standard) => {
+    expect(() => assertDefaultDataRoots([id], { [name]: standard }, "/test")).not.toThrow();
+    for (const value of ["/other", "relative", ":memory:", "/other/.." + standard]) {
+      const environment = { [name]: value };
+      expect(() => assertDefaultDataRoots(["codex", id], environment, "/test")).toThrow(name);
+      expect(() => assertDefaultDataRoots(["claude"], environment, "/test")).not.toThrow();
+    }
+    if (id === "opencode") {
+      expect(() => assertDefaultDataRoots([id], { [name]: standard + "/" }, "/test")).toThrow(name);
+    }
+  });
+
+  it("preserves every allowed root and refuses relative, custom and inherited target names", () => {
+    expect(() => assertDefaultDataRoots(["opencode"], {
+      XDG_DATA_HOME: "/test/.local/share", XDG_STATE_HOME: "/test/.local/state", XDG_CACHE_HOME: "/test/.cache"
+    }, "/test")).not.toThrow();
+    for (const variable of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
+      for (const value of ["relative", "/external"]) {
+        expect(() => assertDefaultDataRoots(["opencode"], { [variable]: value }, "/test")).toThrow(variable);
+        expect(() => assertDefaultDataRoots(["grok", "antigravity"], { [variable]: value }, "/test")).not.toThrow();
+      }
+    }
+    for (const name of ["__proto__", "constructor", "toString"]) expect(() => parseTargets(name)).toThrow(/Unknown target/);
+  });
+
   it("rejects custom data roots only for selected providers", () => {
     expect(() => assertDefaultDataRoots(["codex"], { CODEX_HOME: "/custom" }, "/fixture")).toThrow(/CODEX_HOME/);
     expect(() => assertDefaultDataRoots(["copilot"], { COPILOT_HOME: "relative" }, "/fixture")).toThrow(/COPILOT_HOME/);

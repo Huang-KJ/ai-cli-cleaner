@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { discoverConversations } from "../src/conversations/discover.js";
 import { deleteConversations } from "../src/conversations/delete.js";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
@@ -31,6 +31,38 @@ async function fixture() {
 }
 
 describe("other selected conversation ownership", () => {
+  it("previews file-only Grok sessions without creating an empty private database copy", async () => {
+    const item = await fixture();
+    const selected = path.join(item.home, ".grok", "sessions", "group", "selected");
+    await fs.mkdir(selected, { recursive: true });
+    const file = path.join(selected, "summary.json");
+    await fs.writeFile(file, '{"info":{"id":"selected"}}');
+    const discovery = await discoverConversations(["grok"], item);
+    const temporary = vi.spyOn(fs, "mkdtemp");
+    try {
+      const result = await deleteConversations(discovery.conversations, { ...item, dryRun: true });
+      expect(result.previewed.map(({ id }) => id)).toEqual(["selected"]);
+      expect(temporary).not.toHaveBeenCalled();
+      expect(item.moved).toEqual([]);
+      expect(await fs.readFile(file, "utf8")).toBe('{"info":{"id":"selected"}}');
+    } finally { temporary.mockRestore(); }
+  });
+
+  it("refuses duplicate session identifiers in a Grok summary instead of trusting the last one", async () => {
+    const item = await fixture();
+    const selected = path.join(item.home, ".grok", "sessions", "group", "selected");
+    await fs.mkdir(selected, { recursive: true });
+    const file = path.join(selected, "summary.json");
+    const content = '{"info":{"id":"retained","id":"selected"}}';
+    await fs.writeFile(file, content);
+    const discovery = await discoverConversations(["grok"], item);
+    expect(discovery.conversations[0]?.disabledReason).toMatch(/duplicate keys/i);
+    const result = await deleteConversations(discovery.conversations, item);
+    expect(result.deleted).toEqual([]);
+    expect(item.moved).toEqual([]);
+    expect(await fs.readFile(file, "utf8")).toBe(content);
+  });
+
   it("deletes Copilot data linked through explicit foreign keys while preserving another session", async () => {
     const item = await fixture();
     const root = path.join(item.home, ".copilot");
@@ -63,6 +95,89 @@ describe("other selected conversation ownership", () => {
       expect(checked.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { checked.close(); }
     await expect(fs.lstat(selected)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("follows composite Copilot keys in reverse table order and preserves nullable or unrelated rows", async () => {
+    const item = await fixture();
+    const root = path.join(item.home, ".copilot");
+    await fs.mkdir(root, { recursive: true });
+    const file = path.join(root, "session-store.db");
+    const database = new DatabaseSync(file);
+    try {
+      database.exec(`CREATE TABLE details(id INTEGER PRIMARY KEY, chunk INTEGER REFERENCES chunks(id), value BLOB);
+        CREATE TABLE chunks(id INTEGER PRIMARY KEY, room TEXT, seq TEXT, FOREIGN KEY(room,seq) REFERENCES messages);
+        CREATE TABLE messages(room TEXT, seq TEXT, session_id TEXT REFERENCES sessions(id), PRIMARY KEY(room,seq));
+        CREATE TABLE sessions(id TEXT PRIMARY KEY);
+        INSERT INTO sessions VALUES('selected'),('retained');
+        INSERT INTO messages VALUES('a|b','c','selected'),('a','b|c','retained'),('a|b','d','retained');
+        INSERT INTO chunks VALUES(1,'a|b','c'),(2,'a','b|c'),(3,'a|b','d'),(4,NULL,'c'),(5,'a|b','c');
+        INSERT INTO details VALUES(1,1,X'00ff'),(2,2,X'0100'),(3,3,X'0101'),(4,4,X'0200'),(5,5,X'0300');`);
+    } finally { database.close(); }
+    const found = await discoverConversations(["copilot"], item);
+    expect(found.warnings).toEqual([]);
+    const selected = found.conversations.filter(({ id }) => id === "selected");
+    const original = await fs.readFile(file);
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    let deletes: string[];
+    try {
+      const preview = await deleteConversations(selected, { ...item, dryRun: true });
+      expect(preview.failures).toEqual([]);
+      expect(preview.previewed).toHaveLength(1);
+      deletes = prepare.mock.calls.map(([sql]) => sql).filter((sql) => sql.startsWith('DELETE FROM "chunks"'));
+    } finally { prepare.mockRestore(); }
+    expect(await fs.readFile(file)).toEqual(original);
+    const result = await deleteConversations(selected, item);
+    expect(result.failures).toEqual([]);
+    const checked = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(checked.prepare("SELECT id FROM chunks ORDER BY id").all()).toEqual([{ id: 2 }, { id: 3 }, { id: 4 }]);
+      expect(checked.prepare("SELECT id, hex(value) AS body FROM details ORDER BY id").all())
+        .toEqual([{ id: 2, body: "0100" }, { id: 3, body: "0101" }, { id: 4, body: "0200" }]);
+      expect(checked.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally { checked.close(); }
+    expect(deletes).toHaveLength(1);
+  });
+
+  it("does not propagate ownership along a foreign key with a different JS type", async () => {
+    const item = await fixture();
+    const root = path.join(item.home, ".copilot");
+    await fs.mkdir(root, { recursive: true });
+    const file = path.join(root, "session-store.db");
+    const database = new DatabaseSync(file);
+    try {
+      database.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY);
+        CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT REFERENCES sessions(id));
+        CREATE TABLE links(parent TEXT REFERENCES messages(id) ON DELETE CASCADE);
+        INSERT INTO sessions VALUES('selected');
+        INSERT INTO messages VALUES(1,'selected');
+        INSERT INTO links VALUES('1');`);
+    } finally { database.close(); }
+    const original = await fs.readFile(file);
+    const found = await discoverConversations(["copilot"], item);
+    const result = await deleteConversations(found.conversations, item);
+    expect(result.failures[0]?.error.message).toMatch(/Unselected data in links/);
+    expect(item.moved).toEqual([]);
+    expect(await fs.readFile(file)).toEqual(original);
+  });
+
+  it("disables Grok deletion across groups when a missing summary prevents child validation", async () => {
+    const item = await fixture();
+    const root = path.join(item.home, ".grok", "sessions");
+    const missing = path.join(root, "group-a", "unknown");
+    const valid = path.join(root, "group-b", "known");
+    await fs.mkdir(missing, { recursive: true });
+    await fs.mkdir(valid, { recursive: true });
+    await fs.writeFile(path.join(valid, "summary.json"), JSON.stringify({ info: { id: "known" } }));
+    const discovery = await discoverConversations(["grok"], item);
+    expect(discovery.conversations.map(({ id }) => id).sort()).toEqual(["known", "unknown"]);
+    expect(discovery.warnings.join("\n")).toContain(path.join(missing, "summary.json"));
+    expect(discovery.conversations.find(({ id }) => id === "unknown")?.disabledReason).toMatch(/summary is missing/);
+    expect(discovery.conversations.find(({ id }) => id === "known")?.disabledReason).toMatch(/child conversations cannot be validated/);
+    const result = await deleteConversations(discovery.conversations, item);
+    expect(result.failures.map(({ error }) => error.message)).toEqual(
+      discovery.conversations.map(({ disabledReason }) => disabledReason)
+    );
+    expect(item.moved).toEqual([]);
   });
 
   it("refuses conflicting Grok summary identifiers before deleting a conversation", async () => {

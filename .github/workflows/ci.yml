@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26, ubuntu-24.04]
-        node-version: [22.22.2, 24.15.0, 26.0.0, 22, 24, 26]
+        node-version: [22.24.0, 24.24.0, 26.15.1, 22, 24, 26]
         include:
           - os: macos-26-intel
             node-version: 24
@@ -63,4 +63,13 @@ jobs:
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
           "$bundled_npm" install --global --prefix "$RUNNER_TEMP/bundled-npm" --engine-strict --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/ai-cli-cleaner-*.tgz
           "$RUNNER_TEMP/bundled-npm/bin/ai-cleaner" --version
-          "$RUNNER_TEMP/bundled-npm/bin/ai-cleaner" doctor --target codex --json | node -e 'let d = ""; process.stdin.on("data", (c) => d += c).on("end", () => { if (!JSON.parse(d).checks.filter((c) => c.id.startsWith("tool:")).every((c) => c.ok)) process.exit(1); });'
+          "$RUNNER_TEMP/bundled-npm/bin/ai-cleaner" doctor --target codex --json | node -e '
+            const { checks } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            const results = checks.filter((check) => check.id.startsWith("tool:"));
+            if (results.some((check) => check.ok !== true)) throw new Error("A diagnostic tool check failed.");
+            const tools = process.platform === "linux" ? ["proc"] : ["ps", "lsof"];
+            for (const name of [...tools, "trash", "claims"]) {
+              if (!results.some((check) => check.id === "tool:" + name)) {
+                throw new Error("Missing tool check for " + name);
+              }
+            }'

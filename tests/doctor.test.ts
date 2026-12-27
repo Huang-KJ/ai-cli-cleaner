@@ -17,13 +17,46 @@ const loadDoctor = async () => {
 // helper 依執行中的平台選擇；Linux 的 trash 與 claims 共用同一個 helper。
 const claimHelper = process.platform === "linux" ? /\/vendor\/linux-helper-(?:x64|arm64)$/ : /\/vendor\/macos-claims$/;
 const options = () => ({
-  home: "/Users/private-name", platform: "darwin", osRelease: "25.6.0", nodeVersion: "24.15.0", environment: {},
+  home: "/Users/private-name", platform: "darwin", osRelease: "25.6.0", nodeVersion: "24.24.0", environment: {},
   pathExists: async () => true,
   executableAvailable: async () => true,
   findAgents: async () => []
 });
 
 describe("doctor read-only checks", () => {
+  it.each([["opencode", "OPENCODE_DB"], ["grok", "GROK_HOME"]])(
+    "refuses redirected %s storage without disclosing the override", async (id, name) => {
+      const doctor = await loadDoctor();
+      const report = await doctor([id], { ...options(), environment: { [name]: "/private-fixture/data" } });
+      expect(report.ok).toBe(false);
+      expect(report.checks.find((check) => check.id === "roots:" + id))
+        .toMatchObject({ ok: false, message: expect.stringContaining(name) });
+      expect(JSON.stringify(report)).not.toContain("private-fixture");
+    });
+
+  it("keeps diagnostic locations distinct from metadata and environment roots", async () => {
+    const doctor = await loadDoctor();
+    const result = await doctor(["codex", "copilot", "antigravity", "opencode", "grok", "claude"], options());
+    expect(result.agents.map((agent) => agent.roots.map((root) => root.path))).toEqual([
+      ["~/.codex"], ["~/.copilot"],
+      ["~/.gemini/antigravity-cli", "~/.gemini/antigravity-ide", "~/.gemini/antigravity"],
+      ["~/.local/share/opencode", "~/.local/state/opencode"], ["~/.grok"], ["~/.claude"]
+    ]);
+  });
+
+  it("puts problems before successful checks in human output and preserves the report order in JSON", async () => {
+    const checks = [{ id: "tool:trash", ok: true, message: "Trash ready" },
+      { id: "agents:codex", ok: false, message: "Close agent first" }];
+    const test = createCliTestFixture({ doctor: async () => ({ ok: false, checks, agents: [] }) });
+    expect(await runCliCommand(["doctor"], test.dependencies)).toBe(1);
+    const report = test.logs.join("\n");
+    expect(report.indexOf("Close agent first")).toBeLessThan(report.indexOf("Trash ready"));
+    expect(report).toContain("1 of 2");
+    expect(test.logs.at(-1)).toContain("ai-cleaner doctor --target codex");
+    expect(await runCliCommand(["doctor", "--json"], test.dependencies)).toBe(1);
+    expect(JSON.parse(test.logs.at(-1)!).checks.map((item: { id: string }) => item.id)).toEqual(["tool:trash", "agents:codex"]);
+  });
+
   it("reports default roots and readiness without leaking home or raw process commands", async () => {
     const doctor = await loadDoctor();
     const report = await doctor(["codex"], options());
@@ -65,7 +98,12 @@ describe("doctor read-only checks", () => {
     expect(report.checks.find((check) => check.id === "roots:codex")?.message).toContain("custom CODEX_HOME");
     expect(JSON.stringify(report)).not.toContain("/secret");
   });
-  it.each(["22.22.1", "23.0.0", "24.14.9", "25.9.0", "27.0.0"])("marks unsupported Node %s", async (nodeVersion) => {
+  it.each(["22.24.0", "24.24.0", "26.15.1", "26.16.0"])("accepts patched Node %s", async (nodeVersion) => {
+    const doctor = await loadDoctor();
+    const report = await doctor(["codex"], { ...options(), nodeVersion });
+    expect(report.checks.find((check) => check.id === "node")?.ok).toBe(true);
+  });
+  it.each(["22.22.1", "22.23.3", "23.0.0", "24.14.9", "24.23.1", "25.9.0", "26.15.0", "26.15.1-rc.1", "27.0.0"])("marks unsupported Node %s", async (nodeVersion) => {
     const doctor = await loadDoctor();
     const report = await doctor(["codex"], { ...options(), nodeVersion });
     expect(report.checks.find((check) => check.id === "node")?.ok).toBe(false);

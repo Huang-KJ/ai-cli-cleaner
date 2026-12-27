@@ -145,6 +145,20 @@ describe("conversation discovery completeness", () => {
     await expect(assertAntigravityPathsUnchanged(selected, fixture.home)).rejects.toThrow(/added or removed after discovery/);
   });
 
+  it("isolates an invalid Codex index from valid Antigravity history and Grok sessions", async () => {
+    const fixture = await antigravityFixture();
+    await fs.appendFile(fixture.history, '\n{"display":"unrelated history"}\n');
+    await grokSession(fixture.home, "group", "known", "id");
+    const root = path.join(fixture.home, ".codex");
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, "history.jsonl"), '{"session_id":"known"}\nnull\n');
+    const discovery = await discoverConversations(["codex", "antigravity", "grok"], { home: fixture.home });
+    expect(discovery.conversations).toHaveLength(3);
+    const blocked = discovery.conversations.filter((item) => item.disabledReason);
+    expect(blocked.map((item) => item.providerId)).toEqual(["codex"]);
+    expect(blocked[0]?.disabledReason).toMatch(/line 2 must be an object/);
+  });
+
   it.each(["same-group", "other-group"])("disables every Grok copy with the same ID in %s", async (location) => {
     const home = await makeHome();
     const first = await grokSession(home, "group-a", "first", "id");

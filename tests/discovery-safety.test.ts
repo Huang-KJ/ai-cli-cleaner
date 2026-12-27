@@ -18,6 +18,18 @@ afterEach(async () => {
 });
 
 describe("conversation discovery path safety", () => {
+  it("never falls back to Grok when a runtime caller supplies an unknown provider", async () => {
+    const home = await makeHome();
+    const root = path.join(home, ".grok", "sessions", "local", "private");
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(path.join(root, "summary.json"), '{"info":{"id":"private"},"title":"Synthetic"}');
+    const unknown = await discoverConversations(["other" as never], { home });
+    expect(unknown.conversations).toEqual([]);
+    expect(unknown.warnings.join(" ")).toMatch(/unsupported|unknown/i);
+    const known = await discoverConversations(["grok"], { home });
+    expect(known.conversations.map(({ id }) => id)).toEqual(["private"]);
+  });
+
   it("keeps a missing Codex storage root silent", async () => {
     const result = await discoverConversations(["codex"], { home: await makeHome() });
     expect(result).toEqual({ conversations: [], warnings: [] });

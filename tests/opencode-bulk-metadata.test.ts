@@ -2,9 +2,10 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { prepareClean } from "../src/cleaners/plan.js";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
+import { createCliTestFixture, runCliCommand } from "./helpers/cli.js";
 
 const homes: string[] = [];
 afterEach(async () => {
@@ -86,6 +87,52 @@ function change(file: string, sql: string) {
 }
 
 describe("OpenCode bulk metadata publication", () => {
+  it.each([true, false])("rejects shared and session ownership for one aggregate in either order (shared first: %s)", async (first) => {
+    const item = await fixture();
+    const session = `('session-x','ambiguous',2,'session.created.1','{"sessionID":"ambiguous"}')`;
+    const project = `('project-x','ambiguous',3,'project.created.1','{"projectID":"ambiguous"}')`;
+    change(item.file, `INSERT INTO event_sequence VALUES('ambiguous',3,NULL);
+      INSERT INTO event VALUES ${(first ? [project, session] : [session, project]).join(",")};`);
+    const before = await fs.readFile(item.file);
+    await expect(prepareClean(["opencode"], item.options)).rejects.toThrow(/ownership do not match/);
+    expect(item.moved).toEqual([]);
+    expect(await fs.readFile(item.file)).toEqual(before);
+  });
+
+  it("prepares one event deletion per table for a batch and keeps unrelated events", async () => {
+    const item = await fixture();
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    try {
+      await prepareClean(["opencode"], item.options);
+      const deletes = prepare.mock.calls.map(([sql]) => sql).filter((sql) => /^DELETE FROM event/.test(sql));
+      expect(deletes).toEqual(["DELETE FROM event WHERE aggregate_id = ?", "DELETE FROM event_sequence WHERE aggregate_id = ?"]);
+    } finally { prepare.mockRestore(); }
+    expect(rows(item.file).event).toHaveLength(3);
+    expect(item.moved).toEqual([]);
+  });
+
+  it("confirms a real index-only cleanup without reporting zero work or losing the backup", async () => {
+    const item = await fixture();
+    const before = rows(item.file);
+    const prompts: string[] = [];
+    const test = createCliTestFixture({
+      prepareClean: (targets) => prepareClean(targets, item.options),
+      confirm: async ({ message, details }) => {
+        prompts.push([message, ...details ?? []].join("\n"));
+        return true;
+      }
+    });
+    expect(await runCliCommand(["clean", "-t", "opencode"], test.dependencies)).toBe(0);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("OpenCode  1 index update");
+    expect(prompts[0]).toMatch(/backup.*Trash/i);
+    expect(test.logs.join("\n")).toContain("Cleanup: 1 index update.");
+    expect([...prompts, ...test.logs].join("\n")).not.toMatch(/0 items|Moved to Trash: 0|permanent credential/);
+    expect(rows(item.file).session).toEqual([]);
+    expect(rows(item.file).credential).toEqual(before.credential);
+    expect(item.moved).toHaveLength(1);
+  });
+
   it("clears every conversation projection and orphaned session event while preserving shared state and recovery contents", async () => {
     const item = await fixture();
     const before = rows(item.file);

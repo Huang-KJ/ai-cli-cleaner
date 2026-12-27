@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { discoverConversations } from "../src/conversations/discover.js";
 import { deleteConversations } from "../src/conversations/delete.js";
 import { getCodexMetadataPaths } from "../src/conversations/codex-paths.js";
@@ -219,9 +219,10 @@ describe("Codex auxiliary metadata-only inventory", () => {
   ] as const)("excludes remote-only IDs and preserves remote rows in %s", async (file, table, host) => {
     const home = await makeHome();
     const database = await makeDatabase(home, file);
-    database.exec(`CREATE TABLE "${table}"(thread_id TEXT, "${host}" TEXT, body TEXT);
+    database.exec(`CREATE TABLE "${table}"(thread_id TEXT, "${host}" TEXT COLLATE NOCASE, body TEXT);
       INSERT INTO "${table}" VALUES('selected', 'local', 'local selected'),
         ('selected', 'ssh:fixture', 'remote selected'), ('nested', 'local:fixture', 'nested local'),
+        ('remote-case', 'Local:fixture', 'remote case'), ('remote-upper', 'LOCAL', 'remote upper'),
         ('remote-only', 'ssh:fixture', 'remote'), ('unknown', NULL, 'unknown'), ('locality', 'locality', 'unknown')`);
     database.close();
     const discovery = await discoverConversations(["codex"], { home });
@@ -233,7 +234,8 @@ describe("Codex auxiliary metadata-only inventory", () => {
     const retained = new DatabaseSync(path.join(home, ".codex", file), { readOnly: true });
     try {
       expect(retained.prepare(`SELECT body FROM "${table}" ORDER BY body`).all()).toEqual([
-        { body: "nested local" }, { body: "remote" }, { body: "remote selected" }, { body: "unknown" }, { body: "unknown" }
+        { body: "nested local" }, { body: "remote" }, { body: "remote case" }, { body: "remote selected" },
+        { body: "remote upper" }, { body: "unknown" }, { body: "unknown" }
       ]);
     } finally { retained.close(); }
   });
@@ -243,9 +245,10 @@ describe("Codex auxiliary metadata-only inventory", () => {
       for (const host of [false, true]) {
         const home = await makeHome();
         const database = await makeDatabase(home, "sqlite/codex-dev.db");
-        database.exec(`CREATE TABLE "${table}"(thread_id TEXT${host ? ", host_id TEXT" : ""});
+        database.exec(`CREATE TABLE "${table}"(thread_id TEXT${host ? ", host_id TEXT COLLATE NOCASE" : ""});
           INSERT INTO "${table}" VALUES('selected'${host ? ", 'local:fixture'" : ""}), ('retained'${host ? ", 'local'" : ""})`);
-        if (host) database.exec(`INSERT INTO "${table}" VALUES('selected', 'ssh:fixture'), ('remote-only', 'ssh:fixture'), ('unknown', NULL)`);
+        if (host) database.exec(`INSERT INTO "${table}" VALUES('selected', 'ssh:fixture'), ('remote-only', 'ssh:fixture'),
+          ('remote-case', 'Local:fixture'), ('remote-upper', 'LOCAL'), ('unknown', NULL)`);
         database.close();
         const discovery = await discoverConversations(["codex"], { home });
         expect(discovery.warnings).toEqual([]);
@@ -256,12 +259,33 @@ describe("Codex auxiliary metadata-only inventory", () => {
         const retained = new DatabaseSync(path.join(home, ".codex", "sqlite/codex-dev.db"), { readOnly: true });
         try {
           expect(retained.prepare(`SELECT thread_id FROM "${table}" ORDER BY thread_id`).all()).toEqual(
-            (host ? ["remote-only", "retained", "selected", "unknown"] : ["retained"]).map((thread_id) => ({ thread_id }))
+            (host ? ["remote-case", "remote-only", "remote-upper", "retained", "selected", "unknown"] : ["retained"])
+              .map((thread_id) => ({ thread_id }))
           );
         } finally { retained.close(); }
       }
     }
   );
+
+  it("deletes only exact local hosts when several hosts share a thread ID", async () => {
+    const home = await makeHome();
+    const file = "sqlite/codex-dev.db";
+    const database = await makeDatabase(home, file);
+    database.exec(`CREATE TABLE local_thread_catalog(thread_id TEXT, host_id TEXT COLLATE NOCASE);
+      INSERT INTO local_thread_catalog VALUES('selected', 'local'), ('selected', 'local:fixture'),
+        ('selected', 'Local:fixture'), ('selected', 'LOCAL'), ('selected', 'ssh:fixture')`);
+    database.close();
+    const discovery = await discoverConversations(["codex"], { home });
+    expect(discovery.conversations.map(({ id }) => id)).toEqual(["selected"]);
+    const result = await deleteConversations(discovery.conversations, { home, checkOpenPaths: closed, trash: movingTrash(home) });
+    expect(result.failures).toEqual([]);
+    const retained = new DatabaseSync(path.join(home, ".codex", file), { readOnly: true });
+    try {
+      expect(retained.prepare("SELECT host_id FROM local_thread_catalog ORDER BY rowid").all()).toEqual([
+        { host_id: "Local:fixture" }, { host_id: "LOCAL" }, { host_id: "ssh:fixture" }
+      ]);
+    } finally { retained.close(); }
+  });
 
   it.each(["thread_history_1.sqlite", "goals_1.sqlite", "queue_1.sqlite", "sqlite/codex-dev.db", "sqlite/codex.db"])(
     "refuses an unknown table layout in %s without modifying safe inventory", async (file) => {
@@ -326,6 +350,35 @@ describe("Codex auxiliary metadata-only inventory", () => {
         { rollout_path: "/arbitrary/unknown.jsonl" }
       ]);
     } finally { retained.close(); }
+  });
+
+  it("prepares state deletions once per table and retains other threads across a batch", async () => {
+    const home = await makeHome();
+    const file = path.join(home, ".codex", "state_5.sqlite");
+    const database = await makeDatabase(home, "state_5.sqlite");
+    database.exec(`CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT);
+      CREATE TABLE thread_items(thread_id TEXT REFERENCES threads(id) ON DELETE RESTRICT);
+      CREATE TABLE rollout_migration_skipped_rollouts(rollout_path TEXT);
+      INSERT INTO threads VALUES ('first', '/a'), ('second', '/b'), ('keep', '/k');
+      INSERT INTO thread_items SELECT id FROM threads;
+      INSERT INTO rollout_migration_skipped_rollouts SELECT rollout_path FROM threads;`);
+    database.close();
+    const original = await fs.readFile(file);
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    try {
+      const plan = await prepareCodexThreadsMetadata(home, getCodexMetadataPaths(home), ["first", "second"], movingTrash(home));
+      expect(await fs.readFile(file)).toEqual(original);
+      const deletes = prepare.mock.calls.map(([sql]) => sql).filter((sql) => sql.startsWith("DELETE FROM"));
+      expect(deletes).toHaveLength(3);
+      expect(new Set(deletes).size).toBe(3);
+      await plan.execute();
+    } finally { prepare.mockRestore(); }
+    const kept = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(kept.prepare("SELECT * FROM threads").all()).toEqual([{ id: "keep", rollout_path: "/k" }]);
+      expect(kept.prepare("SELECT * FROM thread_items").all()).toEqual([{ thread_id: "keep" }]);
+      expect(kept.prepare("SELECT * FROM rollout_migration_skipped_rollouts").all()).toEqual([{ rollout_path: "/k" }]);
+    } finally { kept.close(); }
   });
 
   it("removes migration records only through the selected thread rollout path", async () => {

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { assertSupportedPlatform, getPlatformSupport } from "../src/platform.js";
+import { runDoctor } from "../src/doctor.js";
+import { createCliTestFixture, runCliCommand } from "./helpers/cli.js";
 
 describe("macOS minimum supported version", () => {
   it.each([
@@ -24,9 +26,31 @@ describe("macOS minimum supported version", () => {
     expect(support.message).toBe("macOS 26 or later, or Linux (kernel 4.18 or later, x64 or arm64), is required.");
   });
 
-  it("keeps the Darwin result independent of the architecture argument", () => {
+  it("supports both Darwin architectures declared in the package", () => {
     expect(getPlatformSupport("darwin", "25.6.0", "x64")).toEqual(getPlatformSupport("darwin", "25.6.0", "arm64"));
-    expect(getPlatformSupport("darwin", "25.6.0", "ia32").supported).toBe(true);
+    expect(getPlatformSupport("darwin", "25.6.0", "x64").supported).toBe(true);
+  });
+
+  it.each(["ia32", "arm", "ppc64", "s390x", "riscv64"])("rejects unsupported Darwin architecture %s", (arch) => {
+    expect(getPlatformSupport("darwin", "25.6.0", arch).supported).toBe(false);
+    expect(() => assertSupportedPlatform("darwin", "25.6.0", arch)).toThrow("x64 or arm64");
+  });
+
+  it("reports an unsupported Darwin architecture and stops before discovery or agent shutdown", async () => {
+    const report = await runDoctor(["codex"], {
+      platform: "darwin", osRelease: "25.6.0", arch: "ia32", home: "/fixture", environment: {},
+      pathExists: async () => false, executableAvailable: async () => true, findAgents: async () => []
+    });
+    expect(report.ok).toBe(false);
+    expect(report.checks.find((check) => check.id === "platform")?.ok).toBe(false);
+    const { dependencies } = createCliTestFixture({
+      assertSupportedPlatform: () => assertSupportedPlatform("darwin", "25.6.0", "ia32")
+    });
+    expect(await runCliCommand(["clean", "--all", "--force-stop", "--yes"], dependencies)).toBe(1);
+    expect(await runCliCommand(["conversations", "--target", "codex", "--dry-run"], dependencies)).toBe(1);
+    expect(dependencies.stopAgents).not.toHaveBeenCalled();
+    expect(dependencies.prepareClean).not.toHaveBeenCalled();
+    expect(dependencies.discoverConversations).not.toHaveBeenCalled();
   });
 
   it("uses the supplied environment and returns a readable error", () => {

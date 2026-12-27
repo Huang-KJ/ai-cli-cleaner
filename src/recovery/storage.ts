@@ -4,11 +4,51 @@ import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import type { FileHandle } from "node:fs/promises";
 import { containsPath, readBoundedFile } from "../fs/paths.js";
+import { assertLinuxClaimMounts } from "../fs/open-files.js";
 
 const privateFileLimit = 32 * 1024 * 1024;
 
+// 一般檔名沿用原名。長檔名須預留 Linux 垃圾桶的碰撞尾碼與 .trashinfo。
+export function claimSlotNames(index: number, source: string): { full: string; shortPrefix?: string } {
+  const prefix = String(index).padStart(3, "0");
+  const full = `${prefix}-${path.basename(source)}`;
+  return Buffer.byteLength(`${full}.10000.trashinfo`) <= 255 ? { full } : { full, shortPrefix: `${prefix}-item-` };
+}
+
 export function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+// 預覽不建立復原區。從家目錄往下找最近的既有目錄，掛載點可能位於其中一層。
+// 先檢查整份計畫，避免先搬走同卷資料才發現後續項目無法原子搬移。
+export async function assertClaimFilesystem(
+  home: string, targets: readonly { path: string; canonicalPath?: string; identity?: { device: number; canonicalPath?: string } }[]
+): Promise<void> {
+  if (!targets.some((target) => target.identity)) return;
+  const state = path.join(home, ".ai-cli-cleaner");
+  let storage = await fs.lstat(home);
+  if (!storage.isDirectory()) throw new Error("Recovery home must be a regular directory.");
+  for (const directory of [state, path.join(state, "recovery")]) {
+    try {
+      const next = await fs.lstat(directory);
+      // 此處只判斷裝置，不跟隨連結。實際需要暫存時仍由 privateDirectory 驗證路徑和權限。
+      if (!next.isDirectory()) break;
+      storage = next;
+    } catch (error) {
+      if (isMissing(error)) break;
+      throw error;
+    }
+  }
+  if (targets.some(({ identity }) => identity && identity.device !== storage.dev)) {
+    throw new Error("Cleanup requires the original data and private recovery storage on the same filesystem. Check the mounted volumes and preview again.");
+  }
+  if (process.platform === "linux") {
+    const canonical = await fs.realpath(home);
+    const sources = targets.flatMap((item) => item.identity
+      ? [item.identity.canonicalPath ?? item.canonicalPath ?? path.join(canonical, path.relative(home, item.path))]
+      : []);
+    await assertLinuxClaimMounts(path.join(canonical, ".ai-cli-cleaner", "recovery"), sources);
+  }
 }
 
 export async function trustedHome(home: string): Promise<string> {
@@ -65,7 +105,7 @@ export async function openPrivateFile(home: string, file: string): Promise<FileH
 export async function readPrivateFile(home: string, file: string): Promise<Buffer> {
   const handle = await openPrivateFile(home, file);
   try {
-    const contents = await readBoundedFile(handle, privateFileLimit, "Recovery record exceeds the size limit.");
+    const contents = await readBoundedFile(handle, file, privateFileLimit, "Recovery record exceeds the size limit.");
     if (!isUtf8(contents)) throw new Error("Recovery record contains invalid UTF-8.");
     return contents;
   } finally {

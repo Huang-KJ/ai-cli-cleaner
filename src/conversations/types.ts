@@ -2,16 +2,18 @@ import type { ProviderId } from "../cleaners/types.js";
 import type { OpenFileCheckFn, TrashFn } from "../cleaners/clean.js";
 import type { CodexMetadataPaths } from "./codex-paths.js";
 
+export interface AntigravityMetadata {
+  kind: "antigravity";
+  summaryDatabase?: string;
+  historyFile?: string;
+  lastConversationsFile?: string;
+}
+
 export type ConversationDeleteStrategy =
   | {
       kind: "local";
       metadata?:
-        | {
-            kind: "antigravity";
-            summaryDatabase?: string;
-            historyFile?: string;
-            lastConversationsFile?: string;
-          }
+        | AntigravityMetadata
         | ({ kind: "codex" } & CodexMetadataPaths)
         | {
             kind: "copilot";
@@ -22,7 +24,10 @@ export type ConversationDeleteStrategy =
       kind: "indexed";
     };
 
+// 只隨本次選取傳遞，避免把內部版本資料寫入 JSON 或日誌。
+export const reviewed = Symbol("reviewed");
 export interface ConversationRecord {
+  [reviewed]?: { files: string[]; rows?: string; memories?: string };
   key: string;
   providerId: ProviderId;
   providerName: string;

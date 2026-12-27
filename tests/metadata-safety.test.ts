@@ -11,7 +11,9 @@ import {
   createMetadataInventory,
   createRecoveryBackup,
   rehearseMetadata,
-  removeRecoveryBackup
+  removeRecoveryBackup,
+  withPrivateReadDatabase,
+  withSqliteSidecars
 } from "../src/conversations/metadata-safety.js";
 import {
   prepareCodexConversationMetadata,
@@ -30,6 +32,72 @@ afterEach(async () => {
 });
 
 describe("metadata safety", () => {
+  it("needs no temporary directory or Trash when Codex has no indexes to rehearse", async () => {
+    const home = await makeHome();
+    const temporary = vi.spyOn(fs, "mkdtemp");
+    try {
+      const plan = await prepareCodexConversationMetadata(home, mockTrash);
+      expect(plan.operations).toEqual([]);
+      expect(temporary).not.toHaveBeenCalled();
+      await fs.mkdir(path.join(home, ".codex"));
+      await fs.writeFile(path.join(home, ".codex", ".codex-global-state.json"), "{}");
+      await expect(plan.validate()).rejects.toThrow(/appeared after preflight/);
+    } finally { temporary.mockRestore(); }
+  });
+
+  it("expands only literal SQLite databases, including homes with special characters", () => {
+    const file = "/home/user*name\nfolder/index.Db";
+    const others = [file + "-WAL", file + "-shm", file + "-journal", file + "-extra", file + "*", file + ".json"];
+    expect(withSqliteSidecars([file, ...others])).toEqual([file, file + "-wal", file + "-shm", file + "-journal", ...others]);
+  });
+
+  it("checks staging permissions without changing them through the path", async () => {
+    const home = await makeHome();
+    const root = path.join(home, ".codex");
+    const file = path.join(root, "index.json");
+    await fs.mkdir(root);
+    await fs.writeFile(file, "{}");
+    const inventory = await createMetadataInventory([file], root, home);
+    const chmod = vi.spyOn(fs, "chmod");
+    try {
+      await rehearseMetadata(inventory, async (copies) => {
+        const directory = path.dirname(copies.get(file)!);
+        expect((await fs.lstat(directory)).mode & 0o7777).toBe(0o700);
+        expect(chmod).not.toHaveBeenCalledWith(directory, expect.anything());
+      });
+    } finally { chmod.mockRestore(); }
+  });
+
+  it("refuses results from a private read when another writer changed the copy", async () => {
+    const home = await makeHome();
+    const root = path.join(home, ".codex");
+    const file = path.join(root, "index.db");
+    await fs.mkdir(root);
+    const database = new DatabaseSync(file);
+    try { database.exec("CREATE TABLE items(id TEXT); INSERT INTO items VALUES('kept')"); }
+    finally { database.close(); }
+    const before = await fs.readFile(file);
+    const inspected = withPrivateReadDatabase(home, root, file, (read) => {
+      const copy = read.location()!;
+      expect(copy).not.toBe(file);
+      const writer = new DatabaseSync(copy);
+      try { writer.exec("UPDATE items SET id='changed'"); }
+      finally { writer.close(); }
+      return read.prepare("SELECT id FROM items").get()?.id;
+    });
+    await expect(inspected).rejects.toThrow(/Private SQLite copy changed/);
+    expect(await fs.readFile(file)).toEqual(before);
+  });
+
+  it("still refuses a missing database when a private read requires it", async () => {
+    const home = await makeHome();
+    const root = path.join(home, ".codex");
+    await fs.mkdir(root);
+    const read = vi.fn();
+    await expect(withPrivateReadDatabase(home, root, path.join(root, "missing.sqlite"), read)).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it("enumerates only known Codex files in plan order, regardless of caller property order", () => {
     const paths = getCodexMetadataPaths("/example", { includeMemories: true });
     const reordered = { kind: "codex", extra: "/unrelated", ...Object.fromEntries(Object.entries(paths).reverse()) };
@@ -108,6 +176,39 @@ describe("metadata safety", () => {
     expect(JSON.parse(await fs.readFile(globalState, "utf8"))).toEqual({
       "pinned-thread-ids": ["remote"], "thread-project-assignments": { remote: "remote-project" }, theme: "dark"
     });
+  });
+
+  it("refuses the entire backup before creating a partial manifest for a missing source", async () => {
+    const home = await makeHome();
+    const root = path.join(home, ".codex");
+    const index = path.join(root, "index.json");
+    const missing = path.join(root, "missing.json");
+    await fs.mkdir(root);
+    await fs.writeFile(index, "{}");
+    const inventory = await createMetadataInventory([index, missing], root, home);
+    await expect(createRecoveryBackup(home, inventory, [index, missing], "codex", ["selected"]))
+      .rejects.toThrow(/backup source/i);
+    await expect(fs.lstat(path.join(home, ".ai-cli-cleaner"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(index, "utf8")).toBe("{}");
+  });
+
+  it("leaves unmodified Codex indexes in place when another index needs a rewrite", async () => {
+    const home = await makeHome();
+    const root = path.join(home, ".codex");
+    await fs.mkdir(root);
+    const index = path.join(root, ".codex-global-state.json");
+    const preferences = `${index}.bak`;
+    await fs.writeFile(path.join(root, "history.jsonl"), '{"session_id":"selected"}\n');
+    await fs.writeFile(index, '{"pinned-thread-ids":["selected","remote"]}');
+    await fs.writeFile(preferences, '{"theme":"dark"}\n');
+    await fs.chmod(preferences, 0o640);
+    const { dev, ino, mode, mtimeMs } = await fs.stat(preferences);
+    const plan = await prepareCodexConversationMetadata(home, mockTrash);
+    expect(plan.operations).toEqual(["Local Codex conversations metadata: .codex-global-state.json"]);
+    await plan.execute();
+    expect(JSON.parse(await fs.readFile(index, "utf8"))).toEqual({ "pinned-thread-ids": ["remote"] });
+    expect(await fs.readFile(preferences, "utf8")).toBe('{"theme":"dark"}\n');
+    expect(await fs.stat(preferences)).toMatchObject({ dev, ino, mode, mtimeMs });
   });
 
   it("rejects bulk source database changes before files are moved", async () => {

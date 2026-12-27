@@ -1,7 +1,8 @@
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { CleanerManifest, PreservationGuard, ScanEntry } from "../cleaners/types.js";
+import type { CleanerManifest, PreservationGuard, ScanEntry, ScanPathIdentity } from "../cleaners/types.js";
+import { metadataByteLimit } from "../conversations/metadata-json.js";
 import {
   containsPath,
   createPathWalkBudget,
@@ -9,14 +10,32 @@ import {
   getCanonicalPath,
   getPathSnapshot,
   getSQLiteBasePath,
+  hashBoundedFile,
   readDirectoryBounded,
   resolvePattern,
-  SQLITE_SIDECAR_SUFFIXES
+  withSqliteSidecars
 } from "./paths.js";
 import { snapshotPreservedPath, validatePreservationGuards } from "./preservation.js";
 
 export interface ScanOptions {
   home?: string;
+}
+
+// 只讀取同一份已掃描的索引，限制容量並在讀取後重新核對路徑及檔案身分。
+export async function hashCleanupIndex(file: string, identity: ScanPathIdentity): Promise<string> {
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (stat.size > metadataByteLimit) throw new Error(`Index resource limit exceeded: ${file}`);
+    const changed = `Index changed during scanning: ${file}`;
+    if (!stat.isFile() || stat.dev !== identity.device || stat.ino !== identity.inode ||
+        stat.size !== identity.sizeBytes || stat.mtimeMs !== identity.modifiedMs) {
+      throw new Error(changed);
+    }
+    const digest = await hashBoundedFile(handle, file, stat);
+    if (!digest) throw new Error(changed);
+    return digest;
+  } finally { await handle.close(); }
 }
 
 export async function scanManifests(
@@ -90,12 +109,15 @@ export async function scanManifests(
           }
           const exists = snapshot !== undefined;
           const sizeBytes = snapshot?.sizeBytes ?? 0;
+          const contentDigest = identity && manifest.contentCheckPatterns?.includes(pattern)
+            ? await hashCleanupIndex(resolvedPath, identity) : undefined;
 
           entries.push({
             ...entryBase,
             path: resolvedPath,
             exists,
             sizeBytes,
+            ...(contentDigest ? { contentDigest } : {}),
             preservationGuards,
             identity: identity
               ? { ...identity, canonicalPath: canonicalResolvedPath }
@@ -123,7 +145,7 @@ function memoryPreservedPaths(pattern: string): string[] {
   if (!pattern.includes("*")) return [pattern];
   const base = pattern.endsWith("*") ? pattern.slice(0, -1) : "";
   if (!base || getSQLiteBasePath(base) !== base) throw new Error("Unsupported memory preservation pattern.");
-  return [base, ...SQLITE_SIDECAR_SUFFIXES.map((suffix) => `${base}${suffix}`)];
+  return withSqliteSidecars([base]);
 }
 
 async function resolveProtectedChildren(

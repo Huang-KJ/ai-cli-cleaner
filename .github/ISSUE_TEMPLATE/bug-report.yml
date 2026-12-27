@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Do not include real conversations, raw databases, secrets, full personal paths, or unredacted logs.
-        Follow SECURITY.md for vulnerabilities and restricted disclosure; real agent data is not required.
+        Use the [private reporting channel](https://github.com/Huang-KJ/ai-cli-cleaner/security/advisories/new) for security issues. Use synthetic data here.
   - type: input
     id: versions
     attributes:

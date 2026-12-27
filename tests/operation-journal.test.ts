@@ -1,13 +1,15 @@
-import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { promises as fs, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
-import { inspectOperation, listOperations, withOperation, wrapOperationTrash } from "../src/recovery/operations.js";
+import { inspectOperation, listOperations, recordMetadata, withOperation, wrapOperationTrash } from "../src/recovery/operations.js";
 import { writePrivateSnapshot } from "../src/recovery/storage.js";
 import { createMetadataPlan } from "../src/conversations/metadata-plan.js";
-import { atomicRewrite, createMetadataInventory } from "../src/conversations/metadata-safety.js";
+import { assertMetadataInventoryUnchanged, atomicRewrite, createMetadataInventory, createRecoveryBackup } from "../src/conversations/metadata-safety.js";
+import { snapshotClaimIdentity } from "../src/fs/claims.js";
+import * as systemTrash from "../src/fs/trash.js";
 
 const homes: string[] = [];
 afterEach(async () => {
@@ -22,6 +24,196 @@ const operation = (home: string) => ({ home, kind: "conversations" as const, tar
 
 // 若搬移未先持久保存意圖、錯誤被寫成成功或備份驗證放寬，這些案例會失敗。
 describe("durable operation journal", () => {
+  it("allows the six existing providers while rejecting inherited properties and unknown names", async () => {
+    const home = await fixture();
+    const target = ["codex", "copilot", "antigravity", "opencode", "grok", "claude"];
+    await withOperation({ ...operation(home), target }, async () => {});
+    const run = vi.fn(async () => {});
+    for (const id of ["constructor", "__proto__", "toString", "new-agent"]) {
+      await expect(withOperation({ ...operation(home), target: [id] }, run)).rejects.toThrow("Unsupported operation target");
+    }
+    expect(run).not.toHaveBeenCalled();
+    const list = await listOperations(home);
+    expect(list).toHaveLength(1);
+    expect(list[0]?.target).toEqual(target);
+  });
+
+  it("reports each concurrent operation's own readable journal before execution", async () => {
+    const home = await fixture();
+    const ids = new Set<string>();
+    const start = (kind: "clean" | "conversations") => {
+      const onStarted = vi.fn((id: string) => { ids.add(id); });
+      return withOperation({ ...operation(home), kind, onStarted }, async () => {
+        expect(onStarted).toHaveBeenCalledOnce();
+        const id = onStarted.mock.calls[0]![0];
+        const { operation: current } = await inspectOperation(id, home);
+        expect(current).toMatchObject({ id, kind, status: "incomplete", phase: "started" });
+        return id;
+      });
+    };
+    const results = await Promise.all([start("clean"), start("conversations")]);
+    expect(ids.size).toBe(2);
+    expect(ids).toEqual(new Set(results));
+    expect((await listOperations(home)).every((entry) => entry.status === "succeeded")).toBe(true);
+  });
+
+  it("stops before execution when reporting the operation ID fails", async () => {
+    const home = await fixture();
+    const execute = vi.fn(async () => undefined);
+    const onStarted = () => { throw new Error("Output unavailable."); };
+    await expect(withOperation({ ...operation(home), onStarted }, execute)).rejects.toThrow("Output unavailable.");
+    expect(execute).not.toHaveBeenCalled();
+    expect((await listOperations(home))[0]?.status).toBe("failed");
+  });
+
+  it.each(["source", "backup", "journal"])("rejects a %s replaced under an open descriptor during verification", async (kind) => {
+    const home = await fixture();
+    const root = path.join(home, ".codex");
+    const original = path.join(root, "index.json");
+    await fs.mkdir(root);
+    await fs.writeFile(original, "{}", { mode: 0o600 });
+    const inventory = await createMetadataInventory([original], root, home);
+    await withOperation(operation(home), () => createRecoveryBackup(home, inventory, [original], "codex", ["selected"]));
+    const [summary] = await listOperations(home);
+    const inspection = await inspectOperation(summary!.id, home);
+    const file = kind === "backup" ? inspection.backups[0]!.files[0]!.backupPath
+      : kind === "journal" ? path.join(home, ".ai-cli-cleaner", "operations", summary!.id, "operation.json") : original;
+    const bytes = await fs.readFile(file);
+    const incoming = path.join(home, "incoming");
+    await fs.writeFile(incoming, kind === "journal" ? Buffer.alloc(bytes.length, 32) : "[]", { mode: 0o600 });
+    let replaced = false;
+    const swap = () => {
+      if (replaced) return;
+      renameSync(file, path.join(home, "saved"));
+      renameSync(incoming, file);
+      replaced = true;
+    };
+    const open = fs.open.bind(fs);
+    const spy = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      const handle = await open(...args);
+      if (args[0] === file) {
+        const stream = handle.createReadStream.bind(handle);
+        vi.spyOn(handle, "createReadStream").mockImplementation((options) => { swap(); return stream(options); });
+        if (kind === "journal") {
+          const read = handle.read.bind(handle) as (...args: unknown[]) => ReturnType<typeof handle.read>;
+          Object.assign(handle, { read: (...args: unknown[]) => { swap(); return read(...args); } });
+        }
+      }
+      return handle;
+    });
+    try {
+      const verify = kind === "source" ? assertMetadataInventoryUnchanged(inventory) : inspectOperation(summary!.id, home);
+      await expect(verify).rejects.toThrow(/changed|does not match/i);
+      expect(replaced).toBe(true);
+      expect(await fs.readFile(path.join(home, "saved"))).toEqual(bytes);
+    } finally { spy.mockRestore(); }
+  });
+
+  it.each(["kind", "status", "metadata stage", "duplicate status", "invalid JSON"])(
+    "rejects ambiguous or damaged %s without echoing private record contents", async (issue) => {
+      const home = await fixture();
+      await withOperation(operation(home), async () => undefined);
+      const [summary] = await listOperations(home);
+      const file = path.join(home, ".ai-cli-cleaner", "operations", summary!.id, "operation.json");
+      const value = JSON.parse(await fs.readFile(file, "utf8"));
+      if (issue === "metadata stage") value.metadata.push({ providerId: "codex", paths: [], stage: ["preparing"] });
+      if (issue === "kind" || issue === "status") value[issue] = [value[issue]];
+      const text = issue === "invalid JSON" ? '{"phase":PRIVATE_MARKER}'
+        : issue === "duplicate status" ? '{"stat\\u0075s":"partial",' + JSON.stringify(value).slice(1) : JSON.stringify(value);
+      await fs.writeFile(file, text);
+      for (const read of [() => listOperations(home), () => inspectOperation(summary!.id, home)]) {
+        const result = await read().catch((error: unknown) => error);
+        expect(result).toBeInstanceOf(Error);
+        expect((result as Error).message).not.toContain("PRIVATE");
+      }
+      expect(await fs.readFile(file, "utf8")).toBe(text);
+    });
+
+  it("keeps each backup when consecutive selections update the same index", async () => {
+    const home = await fixture();
+    const root = path.join(home, ".codex");
+    const file = path.join(root, "index.json");
+    await fs.mkdir(root);
+    await fs.writeFile(file, '["one","two"]');
+    const trash = wrapOperationTrash(async ([directory]) => { await fixtureTrash(directory!); });
+    await withOperation(operation(home), async () => {
+      for (const [id, text] of [["one", '["two"]'], ["two", "[]"]] as const) {
+        const inventory = await createMetadataInventory([file], root, home);
+        const plan = createMetadataPlan({
+          home, inventory, changedPaths: [file], providerId: "codex", conversationIds: [id],
+          write: async (_mark, copies, mapped) => atomicRewrite(copies.get(file)!, text, mapped)
+        });
+        await plan.execute(trash);
+      }
+    });
+    const [summary] = await listOperations(home);
+    const inspected = await inspectOperation(summary!.id, home);
+    expect(inspected.operation.metadata.map((item) => item.stage)).toEqual(["released", "released"]);
+    expect(new Set(inspected.operation.metadata.map((item) => item.manifestSha256)).size).toBe(2);
+    expect(inspected.backups.map((backup) => backup.recoveryPath)).toEqual(inspected.operation.movedPaths);
+    expect(inspected.backups.map((backup) => backup.status)).toEqual(["missing", "missing"]);
+    expect(await fs.readFile(file, "utf8")).toBe("[]");
+  });
+
+  it.each([[false, false], [true, false], [false, true], [true, true]])(
+    "does not trust an interrupted backup (manifest=%s, stale v1 digest=%s)", async (present, stale) => {
+    const home = await fixture();
+    const file = path.join(home, ".codex", "index.json");
+    const directory = path.join(home, ".ai-cli-cleaner", "recovery", randomUUID());
+    const progress = { providerId: "codex", paths: [file] };
+    await withOperation(operation(home), async () => {
+      await recordMetadata({ ...progress, stage: "planned" });
+      await recordMetadata({ ...progress, stage: "preparing", recoveryPath: directory,
+        manifestSha256: stale ? "a".repeat(64) : undefined });
+      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+      if (present) await fs.writeFile(path.join(directory, "manifest.json"), '{"unfinished":', { mode: 0o600 });
+    });
+    const [summary] = await listOperations(home);
+    expect(summary!.status).toBe("failed");
+    const inspected = await inspectOperation(summary!.id, home);
+    expect(inspected.backups).toEqual([expect.objectContaining({ recoveryPath: directory, status: "incomplete", files: [] })]);
+    expect(inspected.operation.metadata[0]?.manifestSha256).toBe(stale ? "a".repeat(64) : undefined);
+  });
+
+  it("halts further movements when a temporary database copy cannot be discarded", async () => {
+    const home = await fixture();
+    const copy = path.join(home, "temp-copy");
+    const source = path.join(home, "original");
+    await fs.writeFile(copy, "private");
+    await fs.writeFile(source, "unchanged");
+    const { discardTemporary } = await vi.importActual<typeof import("../src/fs/temporary.js")>("../src/fs/temporary.js");
+    const failed = vi.spyOn(systemTrash, "moveToSystemTrash").mockRejectedValueOnce(new Error("temporary move failed"));
+    try {
+      await withOperation(operation(home), async () => {
+        await expect(discardTemporary([copy])).rejects.toThrow("temporary move failed");
+        await expect(wrapOperationTrash(async () => { await fixtureTrash(source); })([source]))
+          .rejects.toThrow(/further changes stopped/);
+      });
+      expect(await fs.readFile(source, "utf8")).toBe("unchanged");
+      expect((await listOperations(home))[0]?.status).toBe("failed");
+    } finally { failed.mockRestore(); }
+  });
+
+  it("records uncertainty when a different file reappears after a successful move", async () => {
+    const home = await fixture();
+    const source = path.join(home, "original");
+    await fs.writeFile(source, "original bytes");
+    const expected = new Map([[source, snapshotClaimIdentity(source)]]);
+    await withOperation(operation(home), async () => {
+      await expect(wrapOperationTrash(async () => {
+        await fs.rename(source, path.join(home, "moved"));
+        await fs.writeFile(source, "new bytes");
+      })([source], expected)).rejects.toThrow(/could not be confirmed/);
+    });
+    const [summary] = await listOperations(home);
+    const inspected = await inspectOperation(summary!.id, home);
+    expect(inspected.operation).toMatchObject({
+      status: "partial", movedPaths: [], remainingPaths: [source], uncertainPaths: [source]
+    });
+    expect(await fs.readFile(source, "utf8")).toBe("new bytes");
+    expect(await fs.readFile(path.join(home, "moved"), "utf8")).toBe("original bytes");
+  });
+
   it("records Claude cleanup and retains its recovery inspection", async () => {
     const home = await fixture();
     const file = path.join(home, "history.jsonl");
@@ -77,11 +269,13 @@ describe("durable operation journal", () => {
       return handle;
     });
     let executed = false;
+    const onStarted = vi.fn();
     try {
-      await expect(withOperation(operation(home), async () => { executed = true; }))
+      await expect(withOperation({ ...operation(home), onStarted }, async () => { executed = true; }))
         .rejects.toThrow(/operation journal could not be saved safely/i);
       expect(injected).toBe(true);
       expect(executed).toBe(false);
+      expect(onStarted).not.toHaveBeenCalled();
       expect(await fs.readdir(path.join(home, ".ai-cli-cleaner", "operations")))
         .toEqual(before.map((entry) => entry.id));
       const state = path.join(home, ".ai-cli-cleaner");
@@ -233,6 +427,30 @@ describe("durable operation journal", () => {
     await fs.writeFile(raw.files[0].backupPath, "tampered");
     await expect(inspectOperation(summary!.id, home)).rejects.toThrow(/Backup SHA-256 does not match/);
   });
+
+  it.each(["missing source", "repeated source", "invalid kind"])(
+    "rejects a manifest with a %s even when all listed checksums match", async (issue) => {
+      const home = await fixture();
+      const root = path.join(home, ".codex");
+      await fs.mkdir(root);
+      const files = ["first.json", "second.json"].map((name) => path.join(root, name));
+      for (const file of files) await fs.writeFile(file, "{}");
+      const inventory = await createMetadataInventory(files, root, home);
+      const backup = await withOperation(operation(home), () =>
+        createRecoveryBackup(home, inventory, files, "codex", ["selected"]));
+      const [summary] = await listOperations(home);
+      const manifest = JSON.parse(await fs.readFile(backup!.manifestPath, "utf8"));
+      if (issue === "missing source") manifest.files.pop();
+      if (issue === "repeated source") manifest.files[1].originalPath = files[0];
+      if (issue === "invalid kind") manifest.files[0].kind = ["json"];
+      const bytes = JSON.stringify(manifest);
+      await fs.writeFile(backup!.manifestPath, bytes);
+      const file = path.join(home, ".ai-cli-cleaner", "operations", summary!.id, "operation.json");
+      const record = JSON.parse(await fs.readFile(file, "utf8"));
+      record.metadata[0].manifestSha256 = createHash("sha256").update(bytes).digest("hex");
+      await fs.writeFile(file, JSON.stringify(record));
+      await expect(inspectOperation(summary!.id, home)).rejects.toThrow(/manifest/i);
+    });
 
   it("halts the remaining batch after an uncertain metadata write", async () => {
     const home = await fixture();

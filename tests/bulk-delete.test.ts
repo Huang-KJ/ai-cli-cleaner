@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getManifests } from "../src/cleaners/manifests.js";
 import { prepareClean } from "../src/cleaners/plan.js";
 import type { ProviderId } from "../src/cleaners/types.js";
+import { scanManifests } from "../src/fs/scan.js";
 
 let home: string;
 let moved: string[];
@@ -273,11 +275,91 @@ describe("all-conversation deletion", () => {
       expect(moved).toEqual([]);
     });
 
-  it("rejects a directory masquerading as an Antigravity cache index", async () => {
-    const child = await write(".gemini/antigravity-cli/cache/last_conversations.json/project.txt");
-    await expect(planFor(["antigravity"])).rejects.toThrow(/regular file/);
+  it.each(["last_conversations.json", "lastConversations.json"])(
+    "refuses a changed Antigravity cache index %s even when its size and mtime are unchanged", async (name) => {
+      const other = await write(".copilot/session-state/one/events.jsonl");
+      const file = await write(`.gemini/antigravity-cli/cache/${name}`, '{"work":"A"}');
+      await fs.utimes(file, 1700000000, 1700000000);
+      const before = await fs.stat(file);
+      const plan = await planFor(["copilot", "antigravity"]);
+      await fs.writeFile(file, '{"work":"B"}');
+      await fs.utimes(file, 1700000000, 1700000000);
+      const after = await fs.stat(file);
+      expect([after.ino, after.size, after.mtimeMs]).toEqual([before.ino, before.size, before.mtimeMs]);
+
+      await expect(plan.execute()).rejects.toThrow(`Path changed after scanning; rerun the command: ${file}`);
+      expect(moved).toEqual([]);
+      expect(await fs.readFile(other, "utf8")).toBe("synthetic");
+      expect(await fs.readFile(file, "utf8")).toBe('{"work":"B"}');
+    });
+
+  it("refuses to hash oversized Antigravity cache indexes", async () => {
+    const file = await write(".gemini/antigravity-cli/cache/last_conversations.json");
+    await fs.truncate(file, 64 * 1024 * 1024 + 1);
+    await expect(planFor(["antigravity"])).rejects.toThrow(/resource limit exceeded/);
+    expect(moved).toEqual([]);
+  });
+
+  it("checks Antigravity cache contents again immediately before movement", async () => {
+    const file = await write(".gemini/antigravity-cli/cache/last_conversations.json", '{"work":"A"}');
+    await fs.utimes(file, 1700000000, 1700000000);
+    let checks = 0;
+    const plan = await prepareClean(["antigravity"], {
+      home, trash,
+      checkOpenPaths: async () => {
+        // 全部計畫驗證完畢後，於單一群組的開檔檢查時更新索引。
+        if (++checks === 3) {
+          await fs.writeFile(file, '{"work":"B"}');
+          await fs.utimes(file, 1700000000, 1700000000);
+        }
+        return closed();
+      }
+    });
+    const result = await plan.execute();
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0]?.message).toContain(file);
+    expect(moved).toEqual([]);
+    expect(await fs.readFile(file, "utf8")).toBe('{"work":"B"}');
+  });
+
+  it.each([
+    ["antigravity", ".gemini/antigravity-cli/cache/last_conversations.json"],
+    ["antigravity", ".gemini/antigravity-ide/jetbox_summaries_proto.pb"],
+    ["claude", ".claude/history.jsonl"],
+    ["codex", "Documents/Codex/.DS_Store"],
+    ["codex", ".codex/..codex-global-state.json.tmp-123"],
+    ["copilot", ".copilot/session-store.db"],
+    ["copilot", ".copilot/session-store.db-wal"],
+    ["grok", ".grok/active_sessions.json"],
+    ["grok", ".grok/active_sessions.lock"],
+    ["opencode", ".local/state/opencode/prompt-history.jsonl"]
+  ] as const)("rejects a directory in place of the %s file at %s", async (provider, relative) => {
+    const child = await write(`${relative}/keep.txt`);
+    await expect(planFor([provider])).rejects.toThrow(/regular file/);
     expect(await fs.readFile(child, "utf8")).toBe("synthetic");
     expect(moved).toEqual([]);
+  });
+
+  it("rejects a directory replacing a known file after preview before moving another provider", async () => {
+    const session = await write(".copilot/session-state/one/events.jsonl");
+    const index = await write(".grok/active_sessions.json");
+    const plan = await planFor(["copilot", "grok"]);
+    await fixtureTrash(index);
+    const child = await write(".grok/active_sessions.json/keep.txt");
+    await expect(plan.execute()).rejects.toThrow(/regular file/);
+    expect(moved).toEqual([]);
+    expect(await fs.readFile(session, "utf8")).toBe("synthetic");
+    expect(await fs.readFile(child, "utf8")).toBe("synthetic");
+  });
+
+  it("checks the type of Codex memory sidecars only when memory cleanup is enabled", async () => {
+    const child = await write(".codex/memories_v2_1.sqlite-shm/keep.txt");
+    const retained = await scanManifests(getManifests(["codex"]), { home });
+    expect(retained.some((entry) => entry.error || entry.exists)).toBe(false);
+    const included = await scanManifests(getManifests(["codex"], { includeMemories: true }), { home });
+    const sidecar = included.find((entry) => entry.path === path.dirname(child));
+    expect(sidecar?.error?.message).toMatch(/regular file/);
+    expect(sidecar?.exists).toBe(false);
   });
 
   it("refuses a redirected Antigravity cache without moving files", async () => {

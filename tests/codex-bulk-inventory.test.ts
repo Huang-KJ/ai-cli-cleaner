@@ -3,7 +3,10 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createCliTestFixture, runCliCommand } from "./helpers/cli.js";
+import * as artifacts from "../src/conversations/codex-artifacts.js";
+import { PreflightChangeError } from "../src/conversations/types.js";
 import { prepareClean } from "../src/cleaners/plan.js";
 import { prepareCodexConversationMetadata } from "../src/conversations/codex-metadata.js";
 
@@ -14,6 +17,87 @@ afterEach(async () => {
 const closed = async () => ({ supported: true, openPaths: [] as string[] });
 
 describe("Codex bulk residual inventory", () => {
+  it.each(["rollout", "index"])("classifies growth during the initial %s hash by source", async (source) => {
+    const fixture = await makeFixture();
+    const file = path.join(fixture.root, source === "rollout" ? "sessions/rollout-selected.jsonl" : "history.jsonl");
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, '{"payload":{"id":"selected"}}\n');
+    const access = fs.access.bind(fs);
+    const spy = vi.spyOn(fs, "access").mockImplementation(async (target, mode) => {
+      await access(target, mode);
+      if (target === file) await fs.appendFile(file, '{}\n');
+    });
+    try {
+      const result = await prepareCodexConversationMetadata(fixture.home, fixture.move).catch((error: unknown) => error);
+      expect(result).toBeInstanceOf(Error);
+      expect((result as Error).message).toContain("size changed during hashing");
+      expect(result instanceof PreflightChangeError).toBe(source === "index");
+    } finally { spy.mockRestore(); }
+  });
+
+  it("stops without retrying or stopping agents again when a rollout changes during preflight", async () => {
+    const fixture = await makeFixture();
+    const directory = path.join(fixture.root, "sessions");
+    await fs.mkdir(directory);
+    const file = path.join(directory, "rollout-selected.jsonl");
+    const header = '{"payload":{"id":"selected"}}\n';
+    const turn = '{"type":"event_msg"}\n';
+    await fs.writeFile(file, header);
+    const validate = artifacts.validateCodexRolloutPath;
+    let reads = 0;
+    const spy = vi.spyOn(artifacts, "validateCodexRolloutPath").mockImplementation(async (...args) => {
+      const result = await validate(...args);
+      // 先完成清冊摘要，再於第二次讀取首行後模擬代理追加一筆紀錄。
+      if (args[0] === file && result.status === "valid" && ++reads === 2) await fs.appendFile(file, turn);
+      return result;
+    });
+    const test = createCliTestFixture({
+      stopAgents: vi.fn(async () => {}),
+      confirm: vi.fn(async () => true).mockResolvedValueOnce(true).mockResolvedValue(false),
+      prepareClean: vi.fn(async () => prepareClean(["codex"], {
+        home: fixture.home, checkOpenPaths: closed, trash: fixture.move
+      }))
+    });
+    try {
+      const code = await runCliCommand(["clean", "--target", "codex", "--force-stop"], test.dependencies);
+      expect(await fs.readFile(file, "utf8")).toBe(header + turn);
+      expect(test.dependencies.prepareClean).toHaveBeenCalledOnce();
+      expect(test.dependencies.stopAgents).toHaveBeenCalledOnce();
+      expect(test.dependencies.sleep).not.toHaveBeenCalled();
+      expect(code).toBe(1);
+      expect(test.errors.join("\n")).toContain(file);
+    } finally { spy.mockRestore(); }
+  });
+
+  it("includes the ID of a mixed-case JSONL rollout in the bulk index update", async () => {
+    const fixture = await makeFixture();
+    const directory = path.join(fixture.root, "archived_sessions");
+    await fs.mkdir(directory);
+    const file = path.join(directory, "selected.JsOnL");
+    await fs.writeFile(file, '{"payload":{"id":"selected"}}\n');
+    const plan = await prepareClean(["codex"], { home: fixture.home, checkOpenPaths: closed, trash: fixture.move });
+    expect((await plan.execute()).failures).toEqual([]);
+    await expect(fs.lstat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(JSON.parse(await fs.readFile(fixture.global, "utf8"))["pinned-thread-ids"]).toEqual(["nested", "remote-only"]);
+  });
+
+  it.each([
+    ["duplicate ID", Buffer.from('{"payload":{"id":"other","id":"selected"}}'), /duplicate keys/i],
+    ["conflicting IDs", Buffer.from('{"payload":{"id":"selected","thread_id":"other"}}'), /IDs.*match/i],
+    ["invalid UTF-8", Buffer.concat([Buffer.from('{"id":"selected","cwd":"'), Buffer.from([255]), Buffer.from('"}')]), /invalid UTF-8/i],
+    ["malformed JSON", Buffer.from("SYNTHETIC_PRIVATE_BODY"), /invalid.*JSON/i]
+  ] as const)("does not accept a rollout header with %s or echo its contents", async (_kind, contents, reason) => {
+    const fixture = await makeFixture();
+    const directory = path.join(fixture.root, "sessions");
+    await fs.mkdir(directory);
+    const file = path.join(directory, "rollout-selected.jsonl");
+    await fs.writeFile(file, contents);
+    const refusal = prepareClean(["codex"], { home: fixture.home, checkOpenPaths: closed, trash: fixture.move });
+    await expect(refusal).rejects.toThrow(reason);
+    await expect(refusal).rejects.not.toThrow(/SYNTHETIC_PRIVATE_BODY/);
+    expect(await fs.readFile(file)).toEqual(contents);
+  });
+
   it("preserves unreadable memory databases, sidecars, Markdown, and memory-only references by default", async () => {
     const fixture = await makeFixture();
     const files: string[] = [];

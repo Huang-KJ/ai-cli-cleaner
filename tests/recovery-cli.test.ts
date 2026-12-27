@@ -11,17 +11,40 @@ function fixture() {
   return { dependencies: test.dependencies, output: test.output, events };
 }
 describe("read-only recovery CLI entry point", () => {
+  it("shows how to inspect the latest record without adding guidance to JSON", async () => {
+    const test = fixture();
+    expect(await command(["recovery", "list"], test.dependencies)).toBe(0);
+    expect(test.output.join("\n")).toContain("ai-cleaner recovery inspect test-id");
+  });
+
   it("lists operation summaries as JSON without invoking mutation dependencies", async () => {
     const test = fixture();
     expect(await command(["recovery", "list", "--json"], test.dependencies)).toBe(0);
     expect(test.events).toEqual(["list"]);
+    expect(test.output).toHaveLength(1);
     expect(JSON.parse(test.output[0]!)[0]).toMatchObject({ id: "test-id", status: "partial", target: ["codex"] });
   });
   it("inspect selects exactly one operation ID and prints its manual instructions", async () => {
     const test = fixture();
     expect(await command(["recovery", "inspect", "test-id"], test.dependencies)).toBe(0);
     expect(test.events).toEqual(["inspect:test-id"]);
+    expect(test.output.slice(1).join("\n")).toContain("Status: partial");
     expect(test.output.join("\n")).toContain("Inspect manually");
+  });
+  it("does not describe an uncertain disappearance as a confirmed move", async () => {
+    const test = fixture();
+    const inspect = test.dependencies.inspectRecovery;
+    test.dependencies.inspectRecovery = async (id) => {
+      const report = await inspect(id);
+      report.operation.movedPaths = ["/fixture/missing"];
+      report.operation.uncertainPaths = ["/fixture/missing"];
+      return report;
+    };
+    expect(await command(["recovery", "inspect", "test-id"], test.dependencies)).toBe(0);
+    const summary = test.output.slice(1).join("\n");
+    expect(summary).toContain("1 absent");
+    expect(summary).toContain("1 uncertain");
+    expect(summary).not.toContain("1 moved");
   });
   it.each([false, true])("shows terminal-safe linked claim mappings in inspection (json=%s)", async (json) => {
     const test = fixture();
@@ -33,6 +56,7 @@ describe("read-only recovery CLI entry point", () => {
     expect(await command(["recovery", "inspect", "test-id", ...(json ? ["--json"] : [])], test.dependencies)).toBe(0);
     expect(test.output[0]).not.toMatch(/\p{Bidi_Control}/u);
     const report = JSON.parse(test.output[0]!);
+    if (json) expect(test.output).toHaveLength(1);
     expect(report.claims).toEqual([{ directory, recordPath: `${directory}/claim.json`, status: "recorded", state: "committed", targets: [target] }]);
     expect(test.output[0]).toContain("原始");
   });

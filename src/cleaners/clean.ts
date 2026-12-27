@@ -11,6 +11,7 @@ import {
 import type { CleanResult, ScanEntry } from "./types.js";
 import type { ClaimIdentity } from "../fs/claims.js";
 import { validatePreservationGuards } from "../fs/preservation.js";
+import { hashCleanupIndex } from "../fs/scan.js";
 
 export type TrashFn = (paths: string[], expected?: Map<string, ClaimIdentity>) => Promise<void>;
 export type OpenFileCheckFn = (paths: string[]) => Promise<OpenFileCheck>;
@@ -19,6 +20,16 @@ export interface CleanOptions {
   batch?: boolean;
   checkOpenPaths: OpenFileCheckFn;
   trash: TrashFn;
+}
+
+// 呼叫端先登記已搬移的項目，再把剩下的錯誤附到該次操作的復原資訊。
+export function cleanupError(result: CleanResult, scope: "selected" | "bulk"): Error | undefined {
+  if (!result.failures.length && !result.scanErrors.length) return;
+  const messages = result.failures.map(({ error }) => error.message);
+  for (const entry of result.scanErrors) {
+    messages.push(entry.error?.message ?? (scope === "selected" ? `Cannot scan ${entry.path}` : ""));
+  }
+  return new Error(scope === "bulk" ? messages.filter(Boolean).join("\n") : messages.join("; "));
 }
 
 export async function validateEntries(entries: ScanEntry[]): Promise<void> {
@@ -118,7 +129,7 @@ async function findChangedEntry(
     let currentIdentity;
     let currentCanonicalPath;
     try {
-      currentIdentity = await getPathIdentity(entry.path);
+      currentIdentity = await getPathIdentity(entry.path, entry.identity.reviewDigest !== undefined);
       currentCanonicalPath = entry.identity.canonicalPath === undefined
         ? undefined
         : await getCanonicalPath(entry.path);
@@ -160,11 +171,20 @@ async function findChangedEntry(
     }
     const contentChanged =
       currentIdentity.modifiedMs !== entry.identity.modifiedMs ||
+      (entry.identity.changedMs !== undefined && currentIdentity.changedMs !== entry.identity.changedMs) ||
       currentIdentity.sizeBytes !== entry.identity.sizeBytes ||
+      currentIdentity.reviewDigest !== entry.identity.reviewDigest ||
       currentIdentity.treeFingerprint !== entry.identity.treeFingerprint;
 
     if (contentChanged) {
       return entry;
+    }
+    if (entry.contentDigest !== undefined) {
+      try {
+        if (await hashCleanupIndex(entry.path, currentIdentity) !== entry.contentDigest) return entry;
+      } catch {
+        return entry;
+      }
     }
   }
 

@@ -1,16 +1,18 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { readMetadataText } from "./metadata-json.js";
-import { consumePathWalkBudget, createPathWalkBudget, getPathSize, PathResourceLimitError, readDirectoryBounded,
+import { providerRoot } from "../cleaners/roots.js";
+import { parseMetadataJson, readMetadataText } from "./metadata-json.js";
+import { consumePathWalkBudget, createPathWalkBudget, getPathSnapshot, PathResourceLimitError, readDirectoryBounded,
   type PathWalkBudget } from "../fs/paths.js";
 import { getProviderName } from "../cleaners/manifests.js";
 import {
   antigravityDataPaths, antigravityDirectories, antigravityRoots,
   validateAntigravityDataPath, validateExactStoragePath
 } from "./owned-paths.js";
-import { assertConversationId } from "./types.js";
+import { assertConversationId, reviewed } from "./types.js";
+import { antigravityRows, fileVersion, ReviewRows } from "./review.js";
 import { antigravityHistoryId, asIso, asString, cleanTitle, isRecord, toError } from "./metadata-values.js";
-import { readJsonlLines } from "./metadata-jsonl.js";
+import { readJsonlForDiscovery } from "./metadata-jsonl.js";
 import { withPrivateReadDatabase } from "./metadata-safety.js";
 import { columnNames, quoteIdentifier, tableNames } from "./sqlite.js";
 import type { ConversationDiscovery, ConversationRecord } from "./types.js";
@@ -24,6 +26,7 @@ interface ConversationMetadata {
 }
 
 const PROVIDER_NAME = getProviderName("antigravity");
+const legacyCache = ["antigravity-cli", "cache", "lastConversations.json"];
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function discoverAntigravityConversations(
@@ -31,7 +34,7 @@ export async function discoverAntigravityConversations(
   walkBudget = createPathWalkBudget()
 ): Promise<ConversationDiscovery> {
   const warnings: string[] = [];
-  const root = path.join(home, ".gemini");
+  const root = providerRoot(home, "antigravity");
   const baseNames = antigravityRoots;
   const bases = baseNames.map((name) => ({ name, path: path.join(root, name) }));
   const cliRoot = path.join(root, "antigravity-cli");
@@ -39,6 +42,7 @@ export async function discoverAntigravityConversations(
   const historyFile = path.join(cliRoot, "history.jsonl");
   const lastConversationsFile = path.join(cliRoot, "cache", "last_conversations.json");
   const sharedIndexes = bases.map((base) => path.join(base.path, "jetbox_summaries_proto.pb"));
+  sharedIndexes.push(path.join(root, ...legacyCache));
   const ids = new Map<string, ConversationMetadata>();
   const issues: string[] = [];
   const baseChecks = await Promise.all(bases.map(({ name, path: base }) =>
@@ -80,14 +84,15 @@ export async function discoverAntigravityConversations(
   const historyCheck = metadataChecks[1];
   const recentCheck = metadataChecks[2];
   const readIssues: Array<string | undefined> = [];
-  if (historyCheck?.status === "valid") {
-    readIssues.push(await mergeHistory(ids, historyCheck.path, warnings));
-  }
+  const versions = new ReviewRows();
   if (summaryCheck?.status === "valid") {
-    readIssues.push(await mergeSummaries(ids, summaryCheck.path, warnings, home));
+    readIssues.push(await mergeSummaries(ids, summaryCheck.path, warnings, home, versions));
+  }
+  if (historyCheck?.status === "valid") {
+    readIssues.push(await mergeHistory(ids, historyCheck.path, warnings, versions));
   }
   if (recentCheck?.status === "valid") {
-    readIssues.push(await mergeRecentConversations(ids, recentCheck.path, warnings));
+    readIssues.push(await mergeRecentConversations(ids, recentCheck.path, warnings, versions));
   }
   issues.push(...readIssues.filter((value): value is string => Boolean(value)));
   await mergeStoredIds(ids, bases, root, warnings, issues, walkBudget);
@@ -100,6 +105,7 @@ export async function discoverAntigravityConversations(
   for (const [id, metadata] of ids) {
     consumePathWalkBudget(walkBudget, `${PROVIDER_NAME}:${id}`);
     const dataPaths: string[] = [];
+    const files: string[] = [];
     let sizeBytes = 0;
     for (const candidate of antigravityDataPaths(home, id)) {
       try {
@@ -116,8 +122,11 @@ export async function discoverAntigravityConversations(
           warnings.push(`${PROVIDER_NAME}: conversation ${id} disabled: ${metadata.disabledReason}`);
           continue;
         }
+        const snapshot = await getPathSnapshot(validation.path, { budget: walkBudget, review: !metadata.disabledReason });
+        if (!snapshot) throw new Error("Data disappeared during discovery; refresh the list.");
         dataPaths.push(candidate);
-        sizeBytes += await getPathSize(validation.path, { budget: walkBudget });
+        files.push(fileVersion(snapshot.identity));
+        sizeBytes += snapshot.sizeBytes;
       } catch (error) {
         if (error instanceof PathResourceLimitError) throw error;
         metadata.disabledReason ??= `Cannot fully inspect Antigravity conversation path; deletion disabled: ${candidate}: ${toError(error).message}`;
@@ -132,6 +141,7 @@ export async function discoverAntigravityConversations(
       warnings.push(`${PROVIDER_NAME}: conversation ${id} disabled: ${reason}`);
     }
     conversations.push({
+        [reviewed]: { files: files.sort(), rows: versions.digest(id) },
         key: `antigravity:${id}`,
         providerId: "antigravity",
         providerName: PROVIDER_NAME,
@@ -162,7 +172,7 @@ export async function discoverAntigravityConversations(
 }
 
 export async function assertAntigravitySharedIndexSupported(home: string): Promise<void> {
-  const root = path.join(home, ".gemini");
+  const root = providerRoot(home, "antigravity");
   for (const name of antigravityRoots) {
     const check = await validateExactStoragePath(path.join(root, name, "jetbox_summaries_proto.pb"),
       root, [name, "jetbox_summaries_proto.pb"], "file");
@@ -171,6 +181,12 @@ export async function assertAntigravitySharedIndexSupported(home: string): Promi
     if ((await fs.lstat(check.path)).size > 0) {
       throw new Error("Selected deletion is not supported for Antigravity shared protobuf indexes. Use Antigravity's built-in /resume interface to delete individual conversations. Bulk cleanup deletes all local conversations.");
     }
+  }
+  // 舊版快取沒有已確認的逐筆改寫格式，僅容許空檔或空集合。
+  const cache = await validateExactStoragePath(path.join(root, ...legacyCache), root, legacyCache, "file");
+  if (cache.status === "invalid") throw new Error(`Cannot safely validate the Antigravity legacy cache: ${cache.reason}`);
+  if (cache.status === "valid" && !/^(?:\[\s*\]|\{\s*\})?$/.test((await readMetadataText(cache.path)).trim())) {
+    throw new Error("The Antigravity legacy conversation cache is populated. Use Antigravity's /resume interface for individual deletion.");
   }
 }
 
@@ -181,7 +197,7 @@ export async function assertAntigravityPathsUnchanged(
 ): Promise<void> {
   assertConversationId(conversation.id);
   if (conversation.providerId !== "antigravity") throw new Error("Antigravity conversation target does not match.");
-  const root = path.join(home, ".gemini");
+  const root = providerRoot(home, "antigravity");
   const names = antigravityRoots;
   const allowed = new Set(antigravityDataPaths(home, conversation.id)
     .map((candidate) => path.resolve(candidate)));
@@ -213,15 +229,13 @@ export async function assertAntigravityPathsUnchanged(
 }
 
 async function mergeHistory(
-  ids: Map<string, ConversationMetadata>, file: string, warnings: string[]
+  ids: Map<string, ConversationMetadata>, file: string, warnings: string[], versions: ReviewRows
 ): Promise<string | undefined> {
   try {
-    for await (const { line } of readJsonlLines(file)) {
-      if (!line.trim()) continue;
-      const record: unknown = JSON.parse(line);
+    await readJsonlForDiscovery(file, "Antigravity", (record) => {
       const id = antigravityHistoryId(record);
-      if (!id || !UUID_PATTERN.test(id)) continue;
-      if (!isRecord(record)) throw new Error("Antigravity history row must be an object.");
+      if (!id || !UUID_PATTERN.test(id)) return;
+      versions.add(id, "history", record);
       const previous = ids.get(id);
       ids.set(id, {
         ...previous,
@@ -229,22 +243,23 @@ async function mergeHistory(
         updatedAt: latest(previous?.updatedAt, asIso(record.timestamp)),
         workspace: previous?.workspace ?? asString(record.workspace)
       });
-    }
+    });
     return undefined;
   } catch (error) {
     addWarning(warnings, file, error);
-    return `Cannot read Antigravity history metadata: ${file}: ${toError(error).message}`;
+    return `Cannot validate Antigravity history metadata; deletion disabled: ${file}: ${toError(error).message}`;
   }
 }
 
 async function mergeSummaries(
-  ids: Map<string, ConversationMetadata>, file: string, warnings: string[], home: string
+  ids: Map<string, ConversationMetadata>, file: string, warnings: string[], home: string, versions: ReviewRows
 ): Promise<string | undefined> {
   try {
-    await withPrivateReadDatabase(home, path.join(home, ".gemini"), file, (database) => {
+    await withPrivateReadDatabase(home, providerRoot(home, "antigravity"), file, (database) => {
+      antigravityRows(database, versions);
       const rows = database.prepare(
         "SELECT conversation_id, title, preview, last_modified_time, workspace_uris FROM conversation_summaries"
-      ).all() as Array<Record<string, unknown>>;
+      ).iterate();
       for (const row of rows) {
         const id = asString(row.conversation_id);
         if (!id || !UUID_PATTERN.test(id)) continue;
@@ -258,7 +273,7 @@ async function mergeSummaries(
       }
       for (const table of tableNames(database)) {
         if (table === "conversation_summaries" || !columnNames(database, table).has("conversation_id")) continue;
-        for (const row of database.prepare(`SELECT DISTINCT conversation_id FROM ${quoteIdentifier(table)}`).all()) {
+        for (const row of database.prepare(`SELECT DISTINCT conversation_id FROM ${quoteIdentifier(table)}`).iterate()) {
           const id = asString(row.conversation_id);
           if (id && UUID_PATTERN.test(id) && !ids.has(id)) ids.set(id, {});
         }
@@ -272,13 +287,15 @@ async function mergeSummaries(
 }
 
 async function mergeRecentConversations(
-  ids: Map<string, ConversationMetadata>, file: string, warnings: string[]
+  ids: Map<string, ConversationMetadata>, file: string, warnings: string[], versions: ReviewRows
 ): Promise<string | undefined> {
   try {
-    const value: unknown = JSON.parse(await readMetadataText(file));
+    const value = parseMetadataJson(await readMetadataText(file), "Antigravity recent-conversation cache", file);
     if (!isRecord(value)) throw new Error(`Unrecognized recent-conversation cache: ${file}`);
-    for (const id of Object.values(value)) {
-      if (typeof id === "string" && UUID_PATTERN.test(id) && !ids.has(id)) ids.set(id, {});
+    for (const [workspace, id] of Object.entries(value)) {
+      if (typeof id !== "string" || !UUID_PATTERN.test(id)) continue;
+      versions.add(id, "cache", { workspace });
+      if (!ids.has(id)) ids.set(id, {});
     }
     return undefined;
   } catch (error) {

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderId } from "../src/cleaners/types.js";
-import { assertAgentsStopped, findRunningAgents, identifyAgent, parseAgentProcesses, readProcProcesses, stopAgents } from "../src/fs/agent-processes.js";
+import { AgentIdentityError, assertAgentsStopped, findRunningAgents, identifyAgent, parseAgentProcesses, readProcProcesses, stopAgents } from "../src/fs/agent-processes.js";
 import { fixtureTemp, fixtureTrash, fixtureTrashSync } from "./helpers/fixture-trash.js";
 
 const psRunner = vi.hoisted(() => vi.fn());
@@ -198,6 +198,20 @@ describe("agent process detection", () => {
     expect(identifyAgent("/usr/local/bin/node /tmp/other.js /usr/local/lib/node_modules/@openai/codex/bin/codex.js", "node")).toBeUndefined();
     expect(identifyAgent("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", "node")).toBeUndefined();
     expect(() => identifyAgent("/usr/local/bin/node /Synthetic Folder/node_modules/@openai/codex/bin/codex.js", "node")).toThrow(/Cannot determine the Node agent script boundary/);
+  });
+
+  it("preserves provider order when multiple Node script boundaries are ambiguous", () => {
+    const command = "node /Synthetic Folder/node_modules/@openai/codex/bin/codex.js " +
+      "/opt/node_modules/@github/copilot/npm-loader.js /opt/node_modules/@anthropic-ai/claude-code/cli.js";
+    let failure: unknown;
+    try { identifyAgent(command, "node"); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(AgentIdentityError);
+    expect(failure).toMatchObject({
+      message: "Cannot determine the Node agent script boundary; operation canceled.",
+      providers: ["codex", "copilot", "claude"]
+    });
+    expect(identifyAgent(`node /tmp/other.js ${command}`, "node")).toBeUndefined();
+    expect(identifyAgent("node /opt/node_modules/@github/copilot/dist/cli.jsx", "node")).toBeUndefined();
   });
 
   it("fails closed for known process names with unsupported CLI paths", () => {
@@ -513,6 +527,14 @@ describe("readProcProcesses", () => {
       await mkdir(path.join(proc, "22"));
       await writeFile(path.join(proc, "22", "stat"), "22 no-comm S 1\n");
       await expect(readProcProcesses(proc)).rejects.toThrow("Cannot parse process status.");
+    } finally { await fixtureTrash(path.dirname(proc), { recursive: true, force: true }); }
+  });
+
+  it("propagates unexpected errors while reading a process", async () => {
+    const proc = await procTree();
+    try {
+      await writeFile(path.join(proc, "20"), "not a directory");
+      await expect(readProcProcesses(proc)).rejects.toMatchObject({ code: "ENOTDIR" });
     } finally { await fixtureTrash(path.dirname(proc), { recursive: true, force: true }); }
   });
 });

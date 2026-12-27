@@ -139,6 +139,61 @@ describe("selected conversation storage inventory", () => {
     finally { database.close(); }
   });
 
+  it.each(["directory", "directory with unrelated database", "index"] as const)("deletes a Copilot session backed by %s", async (source) => {
+    const home = await makeHome();
+    const root = path.join(home, ".copilot");
+    const directory = path.join(root, "session-state", "selected");
+    const file = path.join(root, "session-store.db");
+    await fs.mkdir(root);
+    if (source !== "index") await fs.mkdir(directory, { recursive: true });
+    if (source !== "directory") {
+      const database = new DatabaseSync(file);
+      database.exec("CREATE TABLE sessions(id TEXT PRIMARY KEY); INSERT INTO sessions VALUES('retained')");
+      if (source === "index") database.exec("INSERT INTO sessions VALUES('selected')");
+      database.close();
+    }
+    const selected = (await discoverConversations(["copilot"], { home })).conversations.find(({ id }) => id === "selected")!;
+    const result = await deleteConversations([selected], { home, trash: movingTrash(home), checkOpenPaths: closed });
+    expect(result.failures).toEqual([]);
+    expect(result.deleted).toEqual([selected]);
+    await expect(fs.lstat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+    if (source !== "directory") {
+      const database = new DatabaseSync(file, { readOnly: true });
+      try { expect(database.prepare("SELECT id FROM sessions").all()).toEqual([{ id: "retained" }]); }
+      finally { database.close(); }
+    }
+  });
+
+  it.each(["database", "session row"] as const)("rejects an index-only Copilot session when its %s disappears", async (missing) => {
+    const home = await makeHome();
+    const root = path.join(home, ".copilot");
+    await fs.mkdir(root);
+    const file = path.join(root, "session-store.db");
+    const database = new DatabaseSync(file);
+    database.exec("CREATE TABLE sessions(id TEXT PRIMARY KEY); INSERT INTO sessions VALUES('selected'), ('retained')");
+    database.close();
+    const selected = (await discoverConversations(["copilot"], { home })).conversations.find(({ id }) => id === "selected")!;
+    expect(selected.dataPaths).toEqual([]);
+    const retained = missing === "database" ? path.join(home, "relocated.db") : file;
+    if (missing === "database") {
+      await fs.rename(file, retained);
+    } else {
+      const store = new DatabaseSync(file);
+      store.exec("DELETE FROM sessions WHERE id = 'selected'");
+      store.close();
+    }
+    const before = await fs.readFile(retained);
+    const trash = movingTrash(home);
+    for (const dryRun of [false, true]) {
+      const result = await deleteConversations([selected], { home, trash, checkOpenPaths: closed, dryRun });
+      expect(result.deleted).toEqual([]);
+      expect(result.previewed).toEqual([]);
+      expect(result.failures[0]?.error.message).toMatch(/Copilot.*no longer exists.*rescan/);
+      expect(trash).not.toHaveBeenCalled();
+      expect(await fs.readFile(retained)).toEqual(before);
+    }
+  });
+
   it("rejects a Copilot directory added to an index-only selected session", async () => {
     const home = await makeHome();
     const root = path.join(home, ".copilot");
@@ -240,6 +295,63 @@ async function openCodeFixture() {
 }
 
 describe("Codex metadata-only discovery", () => {
+  it.each([
+    ["state_5.sqlite", "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT); INSERT INTO threads VALUES('selected', NULL)"],
+    ["memories_1.sqlite", "CREATE TABLE stage1_outputs(thread_id TEXT PRIMARY KEY); INSERT INTO stage1_outputs VALUES('selected')"],
+    ["history.jsonl", '{"session_id":"selected"}\n'],
+    ["session_index.jsonl", '{"id":"selected"}\n']
+  ] as const)("rejects a Codex session when its only entry in %s disappears", async (name, content) => {
+    const home = await makeHome();
+    const root = path.join(home, ".codex");
+    await fs.mkdir(root);
+    const includeMemories = name === "memories_1.sqlite";
+    const file = path.join(root, name);
+    if (name.endsWith(".sqlite")) {
+      const database = new DatabaseSync(file);
+      database.exec(content);
+      database.close();
+    } else {
+      await fs.writeFile(file, content);
+    }
+    const selected = (await discoverConversations(["codex"], { home, includeMemories })).conversations[0]!;
+    expect(selected.dataPaths).toEqual([]);
+    expect(selected.disabledReason).toBeUndefined();
+    await fs.rename(file, path.join(home, "relocated"));
+    const trash = movingTrash(home);
+    for (const dryRun of [false, true]) {
+      const result = await deleteConversations([selected], { home, includeMemories, dryRun, trash, checkOpenPaths: closed });
+      expect(result.deleted).toEqual([]);
+      expect(result.previewed).toEqual([]);
+      expect(result.failures[0]?.error.message).toMatch(/Codex.*no longer exists.*rescan/);
+      expect(trash).not.toHaveBeenCalled();
+    }
+  });
+
+  it("requires an explicit memory opt-in for a Codex memory-only session", async () => {
+    const home = await makeHome();
+    const file = path.join(home, ".codex", "memories_1.sqlite");
+    await fs.mkdir(path.dirname(file));
+    const database = new DatabaseSync(file);
+    database.exec("CREATE TABLE stage1_outputs(thread_id TEXT PRIMARY KEY); INSERT INTO stage1_outputs VALUES('selected'), ('retained')");
+    database.close();
+    const discovery = await discoverConversations(["codex"], { home, includeMemories: true });
+    const selected = discovery.conversations.find(({ id }) => id === "selected")!;
+    const options = { home, trash: movingTrash(home), checkOpenPaths: closed };
+    const before = await fs.readFile(file);
+    const preserved = await deleteConversations([selected], options);
+    expect(preserved.failures[0]?.error.message).toMatch(/Memory-only conversations are preserved/);
+    const preview = await deleteConversations([selected], { ...options, includeMemories: true, dryRun: true });
+    expect(preview.previewed).toEqual([selected]);
+    expect(options.trash).not.toHaveBeenCalled();
+    expect(await fs.readFile(file)).toEqual(before);
+    const result = await deleteConversations([selected], { ...options, includeMemories: true });
+    expect(result.failures).toEqual([]);
+    expect(result.deleted).toEqual([selected]);
+    const retained = new DatabaseSync(file, { readOnly: true });
+    try { expect(retained.prepare("SELECT thread_id FROM stage1_outputs").all()).toEqual([{ thread_id: "retained" }]); }
+    finally { retained.close(); }
+  });
+
   it("preserves authoritative state titles and timestamps when history also exists", async () => {
     const fixture = await codexFixture();
     const database = new DatabaseSync(fixture.file);

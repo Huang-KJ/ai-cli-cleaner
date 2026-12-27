@@ -1,48 +1,75 @@
-import { homedir } from "node:os";
-import path from "node:path";
+import { withSqliteSidecars } from "../fs/paths.js";
 import type { CleanerManifest, ProviderId } from "./types.js";
+import { isProviderId, providerIds } from "./roots.js";
+export { assertDefaultDataRoots } from "./roots.js";
 
+const codexFiles = [
+  "~/.codex/history.jsonl",
+  "~/.codex/session_index.jsonl",
+  "~/.codex/transcription-history.jsonl",
+  "~/.codex/logs_2.sqlite*",
+  "~/.codex/goals_1.sqlite*",
+  "~/.codex/queue_1.sqlite*",
+  "~/.codex/state_5.sqlite*",
+  "~/.codex/thread_history_1.sqlite*",
+  "~/.codex/turn_metadata_1.sqlite*",
+  "~/.codex/..codex-global-state.json.tmp-*",
+  "~/Documents/Codex/.DS_Store"
+];
+const codexMemoryFiles = ["~/.codex/memories_1.sqlite*", "~/.codex/memories_v2_1.sqlite*"];
+const copilotFiles = [
+  "~/.copilot/session-store.db*",
+  "~/.copilot/command-history-state.json",
+  "~/.copilot/vscode.session.metadata.cache.json"
+];
 // 同一個快取目錄也存放初始設定與預設專案，僅選擇已知的最近對話索引。
-const antigravityIndexes = [
+const antigravityCacheIndexes = [
   "~/.gemini/antigravity-cli/cache/last_conversations.json",
   "~/.gemini/antigravity-cli/cache/lastConversations.json"
 ];
+const antigravityFiles = [
+  "~/.gemini/antigravity-cli/conversation_summaries.db*",
+  "~/.gemini/antigravity-cli/jetbox_summaries_proto.pb",
+  "~/.gemini/antigravity-cli/history.jsonl",
+  // 較早的 CLI 版本使用 ~/.gemini/antigravity，摘要資料庫與 antigravity-cli 同格式。
+  "~/.gemini/antigravity/conversation_summaries.db*",
+  "~/.gemini/antigravity/agyhub_summaries_proto.pb",
+  "~/.gemini/antigravity-ide/jetbox_summaries_proto.pb",
+  ...antigravityCacheIndexes
+];
+const opencodeFiles = [
+  "~/.local/share/opencode/opencode.db*",
+  "~/.local/state/opencode/prompt-history.jsonl"
+];
+const grokFiles = [
+  "~/.grok/active_sessions.json",
+  "~/.grok/active_sessions.json.tmp",
+  "~/.grok/active_sessions.lock"
+];
+const claudeFiles = ["~/.claude/history.jsonl", "~/.claude/stats-cache.json"];
 
-export const manifests: CleanerManifest[] = [
-  {
-    id: "codex",
+const rules: Record<ProviderId, Omit<CleanerManifest, "id">> = {
+  codex: {
     name: "Codex",
+    fileOnlyPatterns: [...codexFiles, ...codexMemoryFiles],
     deletePatterns: [
-      "~/.codex/history.jsonl",
-      "~/.codex/session_index.jsonl",
+      ...codexFiles,
       "~/.codex/sessions",
       "~/.codex/archived_sessions",
       "~/.codex/attachments",
       "~/.codex/dictation-history",
       "~/.codex/generated_images",
-      "~/.codex/transcription-history.jsonl",
       "~/.codex/visualizations",
-      "~/.codex/logs_2.sqlite*",
-      "~/.codex/goals_1.sqlite*",
-      "~/.codex/queue_1.sqlite*",
-      "~/.codex/state_5.sqlite*",
-      "~/.codex/thread_history_1.sqlite*",
-      "~/.codex/turn_metadata_1.sqlite*",
       "~/.codex/thread-writer-locks",
       "~/.codex/rollout-migrations",
-      "~/.codex/shell_snapshots",
-      "~/.codex/..codex-global-state.json.tmp-*",
-      "~/Documents/Codex/.DS_Store",
+      "~/.codex/shell_snapshots"
     ],
-    memoryDeletePatterns: ["~/.codex/memories_1.sqlite*", "~/.codex/memories_v2_1.sqlite*", "~/.codex/memories"],
+    memoryDeletePatterns: [...codexMemoryFiles, "~/.codex/memories"],
     datedDirectoryRoots: ["~/Documents/Codex"],
     preservedPaths: [
       "~/.codex/.codex-global-state.json",
       "~/.codex/.codex-global-state.json.bak",
-      "~/.codex/.codex-global-state.sqlite",
-      "~/.codex/.codex-global-state.sqlite-wal",
-      "~/.codex/.codex-global-state.sqlite-shm",
-      "~/.codex/.codex-global-state.sqlite-journal",
+      ...withSqliteSidecars(["~/.codex/.codex-global-state.sqlite"]),
       "~/.codex/AGENTS.md",
       "~/.codex/agents",
       "~/.codex/auth.json",
@@ -60,15 +87,13 @@ export const manifests: CleanerManifest[] = [
       "~/.codex/vendor_imports"
     ]
   },
-  {
-    id: "copilot",
+  copilot: {
     name: "GitHub Copilot CLI",
+    fileOnlyPatterns: copilotFiles,
     deletePatterns: [
       "~/.copilot/session-state",
-      "~/.copilot/session-store.db*",
-      "~/.copilot/command-history-state.json",
+      ...copilotFiles,
       "~/.copilot/command-history-state",
-      "~/.copilot/vscode.session.metadata.cache.json",
     ],
     preservedPaths: [
       "~/.copilot/agents",
@@ -92,26 +117,19 @@ export const manifests: CleanerManifest[] = [
       "~/.config/github-copilot"
     ]
   },
-  {
-    id: "antigravity",
+  antigravity: {
     name: "Google Antigravity",
-    fileOnlyPatterns: antigravityIndexes,
+    fileOnlyPatterns: antigravityFiles,
+    contentCheckPatterns: antigravityCacheIndexes,
     deletePatterns: [
-      "~/.gemini/antigravity-cli/conversation_summaries.db*",
-      "~/.gemini/antigravity-cli/jetbox_summaries_proto.pb",
+      ...antigravityFiles,
       "~/.gemini/antigravity-cli/annotations",
       "~/.gemini/antigravity-cli/conversations",
       "~/.gemini/antigravity-cli/brain",
-      "~/.gemini/antigravity-cli/history.jsonl",
       "~/.gemini/antigravity-cli/implicit",
       "~/.gemini/antigravity-cli/scratch",
-      ...antigravityIndexes,
-      // 較早的 CLI 版本使用 ~/.gemini/antigravity，摘要資料庫與 antigravity-cli 同格式。
-      "~/.gemini/antigravity/conversation_summaries.db*",
-      "~/.gemini/antigravity/agyhub_summaries_proto.pb",
       "~/.gemini/antigravity/conversations",
       "~/.gemini/antigravity/brain",
-      "~/.gemini/antigravity-ide/jetbox_summaries_proto.pb",
       "~/.gemini/antigravity-ide/annotations",
       "~/.gemini/antigravity-ide/brain",
       "~/.gemini/antigravity-ide/code_tracker",
@@ -155,9 +173,9 @@ export const manifests: CleanerManifest[] = [
       "~/Library/Preferences/com.google.antigravity.plist"
     ]
   },
-  {
-    id: "opencode",
+  opencode: {
     name: "OpenCode",
+    fileOnlyPatterns: opencodeFiles,
     deletePatterns: [
       "~/.local/share/opencode/project",
       "~/.local/share/opencode/repos",
@@ -168,8 +186,7 @@ export const manifests: CleanerManifest[] = [
       "~/.local/share/opencode/storage/todo",
       "~/.local/share/opencode/storage/session_share",
       "~/.local/share/opencode/storage/session_diff",
-      "~/.local/share/opencode/opencode.db*",
-      "~/.local/state/opencode/prompt-history.jsonl",
+      ...opencodeFiles,
       "~/.local/state/opencode/locks"
     ],
     preservedPaths: [
@@ -184,15 +201,10 @@ export const manifests: CleanerManifest[] = [
       "~/.local/state/opencode/model.json"
     ]
   },
-  {
-    id: "grok",
+  grok: {
     name: "Grok Build CLI",
-    deletePatterns: [
-      "~/.grok/sessions",
-      "~/.grok/active_sessions.json",
-      "~/.grok/active_sessions.json.tmp",
-      "~/.grok/active_sessions.lock"
-    ],
+    fileOnlyPatterns: grokFiles,
+    deletePatterns: ["~/.grok/sessions", ...grokFiles],
     memoryDeletePatterns: ["~/.grok/memory"],
     preservedPaths: [
       "~/.grok/auth.json",
@@ -213,11 +225,11 @@ export const manifests: CleanerManifest[] = [
       "~/.grok/version.json"
     ]
   },
-  {
-    id: "claude",
+  claude: {
     name: "Claude Code",
+    fileOnlyPatterns: claudeFiles,
     deletePatterns: [
-      "~/.claude/history.jsonl",
+      ...claudeFiles,
       "~/.claude/file-history",
       "~/.claude/plans",
       "~/.claude/debug",
@@ -233,7 +245,6 @@ export const manifests: CleanerManifest[] = [
       "~/.claude/feedback-bundles",
       "~/.claude/feedback/drafts",
       "~/.claude/usage-data",
-      "~/.claude/stats-cache.json",
       "~/.claude/statsig",
       "~/.claude/logs"
     ],
@@ -261,7 +272,9 @@ export const manifests: CleanerManifest[] = [
       "~/.claude/workflows"
     ]
   }
-];
+};
+
+export const manifests: CleanerManifest[] = providerIds.map((id) => ({ id, ...rules[id] }));
 
 export function getManifests(targets?: ProviderId[], options: { includeMemories?: boolean } = {}): CleanerManifest[] {
   const requested = targets === undefined ? undefined : new Set(targets);
@@ -283,7 +296,6 @@ export function parseTargets(value?: string): ProviderId[] | undefined {
     return undefined;
   }
 
-  const allowed = new Set<ProviderId>(manifests.map((manifest) => manifest.id));
   const targets = value
     .split(",")
     .map((target) => target.trim().toLowerCase())
@@ -293,42 +305,12 @@ export function parseTargets(value?: string): ProviderId[] | undefined {
     throw new Error("Target list cannot be empty.");
   }
 
+  const unique = new Set<ProviderId>();
   for (const target of targets) {
-    if (!allowed.has(target as ProviderId)) {
-      throw new Error(`Unknown target "${target}". Expected one of: ${[...allowed].join(", ")}`);
+    if (!isProviderId(target)) {
+      throw new Error(`Unknown target "${target}". Expected one of: ${providerIds.join(", ")}`);
     }
+    unique.add(target);
   }
-
-  return [...new Set(targets)] as ProviderId[];
-}
-
-export function assertDefaultDataRoots(
-  targets: ProviderId[],
-  environment: NodeJS.ProcessEnv = process.env,
-  home = homedir()
-): void {
-  const roots: Partial<Record<ProviderId, Record<string, string | string[]>>> = {
-    codex: { CODEX_HOME: path.join(home, ".codex") },
-    copilot: { COPILOT_HOME: path.join(home, ".copilot") },
-    claude: {
-      CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
-      CLAUDE_USER_DATA_DIR: ["Claude", "Claude-3p"].map((name) => path.join(home, "Library", "Application Support", name))
-    },
-    opencode: {
-      XDG_DATA_HOME: path.join(home, ".local", "share"),
-      XDG_STATE_HOME: path.join(home, ".local", "state"),
-      XDG_CACHE_HOME: path.join(home, ".cache")
-    }
-  };
-  for (const target of new Set(targets)) {
-    for (const [name, expected] of Object.entries(roots[target] ?? {})) {
-      const value = environment[name];
-      const allowed = Array.isArray(expected) ? expected : [expected];
-      if (value && (!path.isAbsolute(value) || !allowed.includes(path.resolve(value)))) {
-        throw new Error(
-          `Only the default ${target} data directory is supported. A custom ${name} was detected; cleanup stopped to avoid deleting the wrong location.`
-        );
-      }
-    }
-  }
+  return [...unique];
 }

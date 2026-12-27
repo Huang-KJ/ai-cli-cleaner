@@ -1,11 +1,12 @@
 import { homedir } from "node:os";
 import path from "node:path";
-import { cleanEntries, validateEntries } from "../cleaners/clean.js";
+import { cleanEntries, cleanupError, validateEntries } from "../cleaners/clean.js";
 import { getCanonicalPath } from "../fs/paths.js";
+import { assertClaimFilesystem } from "../recovery/storage.js";
 import type { ScanEntry } from "../cleaners/types.js";
-import { codexJsonlIndexes, codexMetadataFiles, scopeCodexMetadata, type CodexMetadataPaths } from "./codex-paths.js";
+import { codexJsonlIndexes, codexMetadataFiles, scopeCodexMetadata, type CodexMemoryOptions, type CodexMetadataPaths } from "./codex-paths.js";
 import { readCodexResidualIds } from "./codex-inventory.js";
-import { readJsonlLines } from "./metadata-jsonl.js";
+import { validateJsonl } from "./metadata-jsonl.js";
 import { prepareCodexThreadsMetadata } from "./codex-metadata.js";
 import { codexDirectArtifact, codexJsonlId } from "./codex-artifacts.js";
 import { attachMetadataFailure, withSqliteSidecars } from "./metadata-safety.js";
@@ -49,6 +50,7 @@ export async function deleteCodexConversations(
       }
       entries.push(...scanned);
     }
+    await assertClaimFilesystem(home, entries);
     await assertCodexConversationsPathsUnchanged(conversations, home);
     const ownedPaths = [...new Set([
       ...entries.filter((entry) => entry.exists).map((entry) => entry.path),
@@ -69,10 +71,8 @@ export async function deleteCodexConversations(
     plan = await prepareCodexThreadsMetadata(
       home, metadata, ids, options.trash,
       [...conversations.flatMap((item) => item.dataPaths), ...entries.filter((entry) => entry.exists).map((entry) => entry.path)],
-      { includeMemories: options.includeMemories, preview: options.dryRun });
-    if (!options.includeMemories && (originalMetadata.memoriesDatabase || originalMetadata.memoriesV2Database)) {
-      await assertNonMemorySelection(conversations.filter((item) => !item.dataPaths.length), metadata, home);
-    }
+      { includeMemories: options.includeMemories, preview: options.dryRun, conversations });
+    await assertIndexOnlySelection(conversations.filter((item) => !item.dataPaths.length), originalMetadata, home, options);
     if (options.dryRun) {
       await assertCodexConversationsPathsUnchanged(conversations, home);
       result.previewed.push(...conversations);
@@ -98,11 +98,8 @@ export async function deleteCodexConversations(
       }
     });
     deletedPaths.push(...cleaned.deleted.map((entry) => entry.path));
-    if (cleaned.failures.length || cleaned.scanErrors.length) {
-      throw attachMetadataFailure(new Error([...cleaned.failures.map((failure) => failure.error.message),
-        ...cleaned.scanErrors.map((entry) => entry.error?.message ?? `Cannot scan ${entry.path}`)].join("; ")),
-      batch ? {} : { metadataChanged: false });
-    }
+    const failure = cleanupError(cleaned, "selected");
+    if (failure) throw attachMetadataFailure(failure, batch ? {} : { metadataChanged: false });
     await plan.validate();
     await assertIndexesClosed();
     await assertCodexConversationsPathsUnchanged(conversations, home,
@@ -130,28 +127,25 @@ export async function deleteCodexConversations(
   }
 }
 
-async function assertNonMemorySelection(
+async function assertIndexOnlySelection(
   conversations: ConversationRecord[],
   metadata: CodexMetadataPaths,
-  home: string
+  home: string,
+  options: CodexMemoryOptions
 ): Promise<void> {
   if (!conversations.length) return;
-  const residual = await readCodexResidualIds(home, metadata);
+  // 共用索引只讀一次，逐一核對沒有獨立資料檔的對話 ID。
+  const residual = await readCodexResidualIds(home, metadata, options);
   if (residual.disabledReason) throw new Error(residual.warnings.join("\n"));
   const ids = new Set(residual.ids);
   for (const [file, kind] of codexJsonlIndexes(metadata)) {
-    if (!file) continue;
-    try {
-      for await (const { line } of readJsonlLines(file)) {
-        if (line.trim()) ids.add(codexJsonlId(JSON.parse(line), kind));
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    await validateJsonl(file, "Codex", (row) => { ids.add(codexJsonlId(row, kind)); });
   }
-  if (conversations.some((item) => !ids.has(item.id))) {
-    throw new Error("Memory-only conversations are preserved; use --include-memories to delete their memory records.");
-  }
+  const missing = conversations.find((item) => !ids.has(item.id));
+  if (!missing) return;
+  const memoryHint = !options.includeMemories && (metadata.memoriesDatabase || metadata.memoriesV2Database)
+    ? " Memory-only conversations are preserved; use --include-memories to delete their memory records." : "";
+  throw new Error(`Codex conversation ${missing.id} no longer exists in the selected indexes; rescan.${memoryHint}`);
 }
 
 function mergeMetadata(conversations: ConversationRecord[]): CodexMetadataPaths {

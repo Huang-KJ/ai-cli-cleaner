@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ProviderId } from "../cleaners/types.js";
-import { systemTools, toolEnvironment, trustedToolPath } from "./trusted-tools.js";
+import { isSkippableProcError, systemTools, toolEnvironment, trustedToolPath } from "./trusted-tools.js";
 
 const execFileAsync = promisify(execFile);
 const PS_ARGS = ["-ww", "-axo", "pid=,ppid=,uid=,lstart=,ucomm=,command="];
@@ -46,15 +46,17 @@ export class AgentIdentityError extends Error {
 const nodeName = String.raw`node(?:js)?(?:-?\d+(?:\.\d+)*)?`;
 const nodeAccounting = new RegExp(`^${nodeName}$`);
 const nodeLauncher = String.raw`^(?:\S*\/)?${nodeName}\s+`;
-const nodeCodex = new RegExp(String.raw`${nodeLauncher}\S*\/node_modules\/@openai\/codex\/bin\/codex\.js(?:\s|$)`);
-const nodeCopilot = new RegExp(String.raw`${nodeLauncher}\S*\/node_modules\/@github\/copilot\/(?:dist\/cli|npm-loader)\.js(?:\s|$)`);
-const nodeClaude = new RegExp(String.raw`${nodeLauncher}\S*\/node_modules\/@anthropic-ai\/claude-code\/cli\.js(?:\s|$)`);
 const nodeScript = new RegExp(String.raw`${nodeLauncher}(\S+)`);
 
+// 辨識執行檔與檢查模糊邊界共用相同的腳本路徑規則。
+const codexScript = /\/node_modules\/@openai\/codex\/bin\/codex\.js(?:\s|$)/;
+const copilotScript = /\/node_modules\/@github\/copilot\/(?:dist\/cli|npm-loader)\.js(?:\s|$)/;
+const claudeScript = /\/node_modules\/@anthropic-ai\/claude-code\/cli\.js(?:\s|$)/;
+const nodeCodex = new RegExp(`${nodeLauncher}\\S*${codexScript.source}`);
+const nodeCopilot = new RegExp(`${nodeLauncher}\\S*${copilotScript.source}`);
+const nodeClaude = new RegExp(`${nodeLauncher}\\S*${claudeScript.source}`);
 const nodeAgentScripts: [ProviderId, RegExp][] = [
-  ["codex", /\/node_modules\/@openai\/codex\/bin\/codex\.js(?:\s|$)/],
-  ["copilot", /\/node_modules\/@github\/copilot\/(?:dist\/cli|npm-loader)\.js(?:\s|$)/],
-  ["claude", /\/node_modules\/@anthropic-ai\/claude-code\/cli\.js(?:\s|$)/]
+  ["codex", codexScript], ["copilot", copilotScript], ["claude", claudeScript]
 ];
 
 export function parseAgentProcesses(output: string, hasAccounting = false): AgentProcess[] {
@@ -76,12 +78,6 @@ export function parseAgentProcesses(output: string, hasAccounting = false): Agen
     });
   }
   return processes;
-}
-
-// 行程中途結束（ENOENT/ESRCH）或屬於不可檢視的其他使用者（EACCES/EPERM）。
-function skippableProcError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ENOENT" || code === "ESRCH" || code === "EACCES" || code === "EPERM";
 }
 
 // 從 procfs 建立與 ps 相同欄位的快照；accounting 取實際執行檔檔名，對應 macOS kernel 會計名稱。
@@ -113,14 +109,14 @@ export async function readProcProcesses(procRoot = "/proc"): Promise<AgentProces
         const exe = await fs.readlink(path.join(base, "exe"));
         accounting = path.basename(exe.endsWith(" (deleted)") ? exe.slice(0, -" (deleted)".length) : exe);
       } catch (error) {
-        if (!skippableProcError(error)) throw error;
+        if (!isSkippableProcError(error)) throw error;
       }
       // Rosetta 會取代 /proc/<pid>/exe；只用原始 argv[0] 判斷是否應阻擋清理。
       const translatedExecutable = accounting === "rosetta" ? path.basename(cmdline.split("\0", 1)[0]!) : undefined;
       processes.push({ pid: Number(name), ppid: Number(ppid), uid: Number(uid), started, command: command || `[${comm}]`, accounting,
         ...(translatedExecutable ? { translatedExecutable } : {}) });
     } catch (error) {
-      if (skippableProcError(error)) continue;
+      if (isSkippableProcError(error)) continue;
       throw error;
     }
   }

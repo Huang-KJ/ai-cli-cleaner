@@ -1,11 +1,14 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { providerRoot } from "../cleaners/roots.js";
 import type { ScanEntry } from "../cleaners/types.js";
-import { containsPath, createPathWalkBudget, getCanonicalPath, getPathSnapshot, readDirectoryBounded } from "../fs/paths.js";
+import { containsPath, createPathWalkBudget, getCanonicalPath, getPathSnapshot, readDirectoryBounded, SQLITE_SIDECAR_SUFFIXES } from "../fs/paths.js";
 import { annotateSQLiteGroups } from "../fs/scan.js";
+import { assertClaimFilesystem } from "../recovery/storage.js";
 import { codexArtifactOwners, codexDirectArtifact, isCodexRolloutName, readCodexArtifactIds, validateCodexRolloutPath } from "./codex-artifacts.js";
 import type { ConversationRecord } from "./types.js";
-import { assertConversationId } from "./types.js";
+import { assertConversationId, reviewed } from "./types.js";
+import { changedSelection, fileVersion } from "./review.js";
 import { toError } from "./metadata-values.js";
 import { validateExactStoragePath, type OwnedPathValidation } from "./storage-paths.js";
 
@@ -17,7 +20,7 @@ export const antigravityDirectories = [
   "brain", "conversations", "implicit", "annotations", "scratch",
   "html_artifacts", "code_tracker", "context_state"
 ] as const;
-const ANTIGRAVITY_SUFFIXES = ["", ".pb", ".pbtxt", ".db", ".db-wal", ".db-shm", ".db-journal"];
+const ANTIGRAVITY_SUFFIXES = ["", ".pb", ".pbtxt", ".db", ...SQLITE_SIDECAR_SUFFIXES.map((suffix) => ".db" + suffix)];
 
 function antigravitySuffixes(directory: string): string[] {
   return directory === "brain" ? [""] : ANTIGRAVITY_SUFFIXES;
@@ -26,7 +29,7 @@ function antigravitySuffixes(directory: string): string[] {
 export function antigravityDataPaths(home: string, id: string): string[] {
   assertConversationId(id);
   return antigravityRoots.flatMap((root) => antigravityDirectories.flatMap((directory) =>
-    antigravitySuffixes(directory).map((suffix) => path.join(home, ".gemini", root, directory, id + suffix))));
+    antigravitySuffixes(directory).map((suffix) => path.join(providerRoot(home, "antigravity"), root, directory, id + suffix))));
 }
 
 export async function validateOwnedConversationPaths(
@@ -102,7 +105,7 @@ export async function assertLocalConversationPathsUnchanged(
   }
   const actual = new Set<string>();
   if (conversation.providerId === "copilot") {
-    const directory = path.join(home, ".copilot", "session-state", conversation.id);
+    const directory = path.join(providerRoot(home, "copilot"), "session-state", conversation.id);
     const checked = await validateCopilotDataPath(directory, conversation.id, home);
     if (checked.status === "invalid") throw new Error(checked.reason);
     if (checked.status === "valid") actual.add(checked.path);
@@ -129,7 +132,7 @@ export async function assertCodexConversationsPathsUnchanged(
     if (conversation.providerId !== "codex") throw new Error("Codex batch scope checks cannot include other agents.");
     actual.set(conversation.id, new Set());
   }
-  const root = path.join(home, ".codex");
+  const root = providerRoot(home, "codex");
   const budget = createPathWalkBudget();
   const list = async (parts: string[]): Promise<import("node:fs").Dirent[]> => {
     const checked = await validateExactStoragePath(path.join(root, ...parts), root, parts, "directory");
@@ -225,11 +228,11 @@ export async function validateCopilotDataPath(
   id: string,
   home: string
 ): Promise<OwnedPathValidation> {
-  const root = path.join(home, ".copilot", "session-state");
+  const root = path.join(providerRoot(home, "copilot"), "session-state");
   if (path.resolve(candidate) !== path.join(path.resolve(root), id)) {
     return { status: "invalid", reason: `Copilot path must be the session-state directory for the specified ID: ${candidate}` };
   }
-  const result = await validateExactStoragePath(candidate, path.join(home, ".copilot"), ["session-state", id], "directory");
+  const result = await validateExactStoragePath(candidate, providerRoot(home, "copilot"), ["session-state", id], "directory");
   return result;
 }
 
@@ -239,12 +242,11 @@ export async function validateAntigravityDataPath(
   home: string
 ): Promise<OwnedPathValidation> {
   assertConversationId(id);
-  const root = path.join(home, ".gemini");
+  const root = providerRoot(home, "antigravity");
   const parts = path.relative(root, candidate).split(path.sep);
-  const [provider, directory, entry] = parts;
-  if (parts.length === 3 && antigravityRoots.some((name) => name === provider) &&
-      antigravityDirectories.some((name) => name === directory) &&
-      antigravitySuffixes(directory).some((suffix) => entry === id + suffix)) {
+  const directory = antigravityDirectories.find((name) => name === parts[1]);
+  if (parts.length === 3 && directory && antigravityRoots.some((name) => name === parts[0]) &&
+      antigravitySuffixes(directory).some((suffix) => parts[2] === id + suffix)) {
     return validateExactStoragePath(candidate, root, parts, directory === "brain" ? "directory" : "either");
   }
   return { status: "invalid", reason: `Antigravity path does not exactly match the conversation ID: ${candidate}` };
@@ -258,12 +260,20 @@ export async function validateCodexArtifactPaths(
   home: string,
   selectedIds: readonly string[] = []
 ): Promise<OwnedPathValidation[]> {
-  const checked = await Promise.all(candidates.map(({ candidate, id }) => {
-    assertConversationId(id);
-    return validateCodexArtifactPathWithIds(candidate, id, home);
-  }));
-  const risky = candidates.filter(({ candidate }, index) => checked[index]?.status === "valid" && codexDirectArtifact(candidate, home));
-  if (!risky.length) return checked;
+  for (const { id } of candidates) assertConversationId(id);
+  // 大型歷史清單可能有數十萬個候選路徑。兩輪查核均分批執行，結果維持輸入順序。
+  const check = async (ids?: ReadonlySet<string>) => {
+    const results: OwnedPathValidation[] = [];
+    for (let offset = 0; offset < candidates.length; offset += 64) {
+      const batch = candidates.slice(offset, offset + 64);
+      results.push(...await Promise.all(batch.map(({ candidate, id }) =>
+        validateCodexArtifactPathWithIds(candidate, id, home, ids))));
+    }
+    return results;
+  };
+  const checked = await check();
+  const risky = candidates.some(({ candidate }, index) => checked[index]?.status === "valid" && codexDirectArtifact(candidate, home));
+  if (!risky) return checked;
   let ids: Set<string>;
   try {
     ids = await readCodexArtifactIds(home, [...selectedIds, ...candidates.map(({ id }) => id)]);
@@ -271,7 +281,7 @@ export async function validateCodexArtifactPaths(
     return checked.map((item, index) => item.status === "valid" && codexDirectArtifact(candidates[index]!.candidate, home)
       ? { status: "invalid", reason: `Cannot determine complete Codex artifact ownership: ${toError(error).message}` } : item);
   }
-  return Promise.all(candidates.map(({ candidate, id }) => validateCodexArtifactPathWithIds(candidate, id, home, ids)));
+  return check(ids);
 }
 
 export async function validateCodexArtifactPath(candidate: string, id: string, home: string): Promise<OwnedPathValidation> {
@@ -284,7 +294,7 @@ async function validateCodexArtifactPathWithIds(
   home: string,
   knownIds?: ReadonlySet<string>
 ): Promise<OwnedPathValidation> {
-  const base = path.join(home, ".codex");
+  const base = providerRoot(home, "codex");
   const directRoots = ["generated_images", "visualizations", "shell_snapshots"];
   for (const rootName of directRoots) {
     const relative = path.relative(path.resolve(path.join(base, rootName)), path.resolve(candidate));
@@ -342,7 +352,9 @@ export async function scanConversationPaths(
   conversation: ConversationRecord,
   home: string
 ): Promise<ScanEntry[]> {
-  return snapshotConversationPaths(conversation, await validateOwnedConversationPaths(conversation, home));
+  const entries = await snapshotConversationPaths(conversation, await validateOwnedConversationPaths(conversation, home));
+  await assertClaimFilesystem(home, entries);
+  return entries;
 }
 
 export async function snapshotConversationPaths(
@@ -352,7 +364,7 @@ export async function snapshotConversationPaths(
   const entries: ScanEntry[] = [];
   for (const entryPath of paths) {
     const canonicalPath = await getCanonicalPath(entryPath);
-    const snapshot = await getPathSnapshot(entryPath);
+    const snapshot = await getPathSnapshot(entryPath, { review: !!conversation[reviewed] });
     entries.push({
       providerId: conversation.providerId,
       providerName: conversation.providerName,
@@ -362,6 +374,16 @@ export async function snapshotConversationPaths(
       sizeBytes: snapshot?.sizeBytes ?? 0,
       identity: snapshot ? { ...snapshot.identity, canonicalPath } : undefined
     });
+  }
+  const original = conversation[reviewed];
+  if (original) {
+    const files = entries.map((entry) => entry.identity ? fileVersion(entry.identity) : "missing").sort();
+    if (conversation.providerId !== "opencode" && files.length !== original.files.length) {
+      throw new Error("Conversation data was added or removed after discovery; refresh the conversation list.");
+    }
+    if (files.length !== original.files.length || files.some((version, index) => version !== original.files[index])) {
+      throw changedSelection();
+    }
   }
   annotateSQLiteGroups(entries);
   return entries;

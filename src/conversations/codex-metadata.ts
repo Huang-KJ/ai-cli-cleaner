@@ -1,21 +1,23 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
-import { assertJsonRewritable, readMetadataText } from "./metadata-json.js";
+import { providerRoot } from "../cleaners/roots.js";
+import { assertJsonRewritable, assertUniqueKeys, parseMetadataJson, readMetadataText } from "./metadata-json.js";
 import type { TrashFn } from "../cleaners/clean.js";
 import { createMetadataPlan, type MetadataPlan, type MetadataPlanResult } from "./metadata-plan.js";
 import { validateExactStoragePath } from "./storage-paths.js";
-import { assertConversationId, PreflightChangeError } from "./types.js";
+import { assertConversationId, PreflightChangeError, reviewed, type ConversationRecord } from "./types.js";
+import { changedSelection, ReviewRows } from "./review.js";
 import { createPathWalkBudget, pathExists, readDirectoryBounded } from "../fs/paths.js";
 import {
   assertKnownCodexDatabases, codexJsonlIndexes, codexMetadataFiles, getCodexMetadataPaths, mapCodexMetadataPaths, scopeCodexMetadata,
   type CodexMetadataPaths, type CodexMemoryOptions
 } from "./codex-paths.js";
 import {
-  codexDatabaseEntries, codexDatabaseSchemas, codexLocalHostSql, codexRequiredColumns,
+  codexDatabaseEntries, codexDatabaseSchemas, codexRequiredColumns, codexScopeSql, collectCodexVersions,
   isLocalCodexHost, readCodexResidualIds, type CodexDatabaseSchema, type CodexTableSchema
 } from "./codex-inventory.js";
 import { isRecord } from "./metadata-values.js";
-import { codexJsonlId, validateCodexRolloutPath } from "./codex-artifacts.js";
+import { codexJsonlId, isCodexRolloutName, validateCodexRolloutPath } from "./codex-artifacts.js";
 import { rewriteJsonl, validateJsonl } from "./metadata-jsonl.js";
 import {
   columnNames, protectSqliteRewrite, protectSqliteRows, quoteIdentifier as quote, tableExists, tableNames,
@@ -37,6 +39,7 @@ import {
 } from "./metadata-safety.js";
 
 type CodexPlanPaths = Partial<CodexMetadataPaths>;
+type CodexScope = { kind: "bulk" } | { kind: "selected"; rollouts: string[]; preview?: boolean; conversations?: ConversationRecord[] };
 
 export interface CodexMetadataPlan extends Omit<MetadataPlan, "execute"> {
   paths: string[];
@@ -51,14 +54,13 @@ export async function prepareCodexThreadsMetadata(
   threadIds: string[],
   trash: TrashFn,
   rolloutPaths: string[] = [],
-  options: CodexMemoryOptions & { preview?: boolean } = {}
+  options: CodexMemoryOptions & { preview?: boolean; conversations?: ConversationRecord[] } = {}
 ): Promise<CodexMetadataPlan> {
   threadIds.forEach(assertConversationId);
   await assertKnownCodexDatabases(home);
   const rollouts = await selectedRolloutPaths(home, threadIds, rolloutPaths);
-  return prepareCodexPlan(home, scopeCodexMetadata(paths, options), trash, threadIds, "Selected Codex conversations", async (mapped, inventory) => {
-    await deleteCodexMetadataInternal(mapped, threadIds, inventory, rollouts);
-  }, options.preview);
+  return prepareCodexPlan(home, scopeCodexMetadata(paths, options), trash, threadIds,
+    { kind: "selected", rollouts, preview: options.preview, conversations: options.conversations });
 }
 
 async function selectedRolloutPaths(home: string, threadIds: string[], candidates: string[]): Promise<string[]> {
@@ -97,7 +99,7 @@ export async function prepareCodexConversationMetadata(
   trash: TrashFn,
   options: CodexMemoryOptions = {}
 ): Promise<CodexMetadataPlan> {
-  const root = path.join(home, ".codex");
+  const root = providerRoot(home, "codex");
   const sourcePaths = getCodexMetadataPaths(home, options);
   if (!path.isAbsolute(home)) throw new Error("Codex home must be an absolute path.");
   const rollouts = await collectCodexRollouts(home);
@@ -137,14 +139,7 @@ export async function prepareCodexConversationMetadata(
     historySnapshotsDatabase: sourcePaths.historySnapshotsDatabase,
     devHistorySnapshotsDatabase: sourcePaths.devHistorySnapshotsDatabase
   };
-  const plan = await prepareCodexPlan(
-    home,
-    paths,
-    trash,
-    threadIds,
-    "Local Codex conversations",
-    async (mapped, inventory) => clearLocalCodexMetadata(mapped, threadIds, inventory)
-  );
+  const plan = await prepareCodexPlan(home, paths, trash, threadIds, { kind: "bulk" });
   return {
     ...plan,
     get recoveryPath() { return plan.recoveryPath; },
@@ -161,23 +156,28 @@ async function prepareCodexPlan(
   paths: CodexPlanPaths,
   trash: TrashFn,
   conversationIds: string[],
-  label: string,
-  run: (mapped: CodexPlanPaths, inventory?: MetadataInventory) => Promise<void>,
-  preview = false
+  scope: CodexScope
 ): Promise<CodexMetadataPlan> {
   if (!path.isAbsolute(home)) throw new Error("Codex home must be an absolute path.");
-  const providerRoot = path.join(path.resolve(home), ".codex");
-  const inventory = await createMetadataInventory(codexMetadataFiles(paths), providerRoot, home, { liveSqlite: preview });
-  const changedPaths = await rehearseMetadata(inventory, async (copies) => {
-    await run(mapCodexPaths(paths, copies));
-  });
-  const operations = changedPaths.map((file) => `${label} metadata: ${path.relative(providerRoot, file)}`);
+  const directory = providerRoot(path.resolve(home), "codex");
+  const preview = scope.kind === "selected" && scope.preview === true;
+  const label = scope.kind === "bulk" ? "Local Codex conversations" : "Selected Codex conversations";
+  const inventory = await createMetadataInventory(codexMetadataFiles(paths), directory, home, { liveSqlite: preview });
+  if (scope.kind === "selected" && !inventory.entries.some((entry) => entry.identity)) {
+    const empty = new ReviewRows();
+    for (const item of scope.conversations ?? []) {
+      if (!item.dataPaths.length) continue;
+      empty.check(item);
+      if ((paths.memoriesDatabase || paths.memoriesV2Database) && item[reviewed]?.memories) throw changedSelection();
+    }
+  }
+  const run = (copies: Map<string, string>, mapped?: MetadataInventory) =>
+    updateCodexMetadata(mapCodexPaths(paths, copies), conversationIds, scope, mapped);
+  const changedPaths = await rehearseMetadata(inventory, run);
+  const operations = changedPaths.map((file) => `${label} metadata: ${path.relative(directory, file)}`);
   const metadata = createMetadataPlan({
     home, inventory, changedPaths, providerId: "codex", conversationIds, previewOnly: preview,
-    write: async (markChanged, copies, mappedInventory) => {
-      markChanged();
-      await run(mapCodexPaths(paths, copies), mappedInventory);
-    }
+    write: (_markChanged, copies, mapped) => run(copies, mapped)
   });
   return {
     paths: inventory.entries.filter((entry) => entry.identity).map((entry) => entry.path),
@@ -197,55 +197,60 @@ function mapCodexPaths(paths: CodexPlanPaths, copies: Map<string, string>): Code
   });
 }
 
-async function deleteCodexMetadataInternal(
+async function updateCodexMetadata(
   paths: CodexPlanPaths,
   threadIds: string[],
-  inventory?: MetadataInventory,
-  rolloutPaths: string[] = []
+  scope: CodexScope,
+  inventory?: MetadataInventory
 ): Promise<void> {
-  const ids: ReadonlySet<unknown> = new Set(threadIds);
-  await validateCodexMetadata(paths);
-  for (const [file, kind] of codexJsonlIndexes(paths)) {
-    await rewriteJsonl(file, "Codex", (row) => !ids.has(codexJsonlId(row, kind)), inventory);
+  const reviewedItems = scope.kind === "selected" && !inventory ? scope.conversations?.filter((item) => item[reviewed]) : undefined;
+  const revisions = reviewedItems?.length ? new ReviewRows() : undefined;
+  const memories = revisions && (paths.memoriesDatabase || paths.memoriesV2Database) ? new ReviewRows() : undefined;
+  const selected = new Set(threadIds);
+  await validateCodexIndexes(paths, undefined, revisions, selected);
+  const targets = await codexGlobalTargets(paths, threadIds, scope.kind === "bulk");
+  for (const [key, schema] of codexDatabaseEntries) {
+    const versions = key === "memoriesDatabase" || key === "memoriesV2Database" ? memories : revisions;
+    await validateCodexDatabase(paths[key], schema, versions ? (db) => collectCodexVersions(db, key, versions, selected) : undefined);
   }
-  const targets = await codexGlobalTargets(paths, threadIds, false);
+  for (const item of reviewedItems ?? []) {
+    if (!item.dataPaths.length && !revisions?.digest(item.id) && !memories?.digest(item.id)) {
+      throw new Error(`Codex conversation ${item.id} no longer exists in the selected indexes; rescan.` +
+        (!paths.memoriesDatabase ? " Memory-only conversations are preserved; use --include-memories to delete their memory records." : ""));
+    }
+    revisions?.check(item);
+    if (memories && item[reviewed]?.memories !== memories.digest(item.id)) throw changedSelection();
+  }
+
+  // 整批清理會搬移原始 JSONL，只需更新共用索引。逐筆刪除則保留其他對話的原始列。
+  if (scope.kind === "selected") {
+    for (const [file, kind] of codexJsonlIndexes(paths)) {
+      await rewriteJsonl(file, "Codex", (row) => !selected.has(codexJsonlId(row, kind)), inventory);
+    }
+  }
   for (const file of paths.globalStateFiles ?? []) await rewriteGlobalState(file, targets, inventory);
   await rewriteGlobalDatabase(paths.globalStateDatabase, targets, inventory);
-  await deleteCodexDatabaseRows(paths, threadIds, inventory, rolloutPaths);
-}
-
-async function deleteCodexDatabaseRows(
-  paths: CodexPlanPaths,
-  threadIds: string[],
-  inventory?: MetadataInventory,
-  rolloutPaths: string[] = []
-): Promise<void> {
   for (const [key, schema] of codexDatabaseEntries) {
-    if (key === "stateDatabase") await deleteStateRows(paths[key], threadIds, inventory, rolloutPaths);
+    if (key === "stateDatabase") await deleteStateRows(paths[key], threadIds, inventory, scope.kind === "selected" ? scope.rollouts : []);
     else if (key === "turnMetadataDatabase") await deleteTurnMetadata(paths[key], threadIds, inventory);
     else await deleteCodexRows(paths[key], schema, threadIds, inventory);
   }
 }
 
-async function validateCodexMetadata(paths: CodexPlanPaths): Promise<void> {
-  await validateCodexIndexes(paths);
-  for (const file of paths.globalStateFiles ?? []) await validateGlobalJson(file);
-  await validateGlobalDatabase(paths.globalStateDatabase);
-  for (const [key, schema] of codexDatabaseEntries) await validateCodexDatabase(paths[key], schema);
-}
-
-async function validateCodexIndexes(paths: CodexPlanPaths, ids?: Set<string>): Promise<void> {
+async function validateCodexIndexes(paths: CodexPlanPaths, ids?: Set<string>, revisions?: ReviewRows, selected?: Set<string>): Promise<void> {
   for (const [file, kind] of codexJsonlIndexes(paths)) {
     await validateJsonl(file, "Codex", (row) => {
       const id = codexJsonlId(row, kind);
       ids?.add(id);
+      if (selected?.has(id)) revisions?.add(id, kind, row);
     });
   }
 }
 
 async function validateCodexDatabase(
   file: string | undefined,
-  expected: CodexDatabaseSchema
+  expected: CodexDatabaseSchema,
+  inspect?: (database: DatabaseSync) => void
 ): Promise<void> {
   if (!file || !(await pathExists(file))) return;
   const database = new DatabaseSync(file, { readOnly: true });
@@ -265,31 +270,19 @@ async function validateCodexDatabase(
         if (!actual.has(column)) throw new Error(`Codex metadata ${table.name} is missing required column ${column}: ${file}`);
       }
     }
+    inspect?.(database);
   } finally { database.close(); }
 }
 
-async function validateGlobalJson(file: string): Promise<void> {
-  if (!(await pathExists(file))) return;
-  const value: unknown = JSON.parse(await readMetadataText(file));
+async function readGlobalJson(file: string) {
+  const text = await readMetadataText(file);
+  const value = parseMetadataJson(text, "Codex global state", file);
   if (!isRecord(value)) throw new Error(`Unrecognized Codex global state: ${file}`);
-  transformCodexGlobalJson(value, noCodexTargets);
-}
-
-async function clearLocalCodexMetadata(
-  paths: CodexPlanPaths,
-  threadIds: string[],
-  inventory?: MetadataInventory
-): Promise<void> {
-  await validateCodexMetadata(paths);
-  // 整批清除另清空共用的 prompt 歷史（比照移除 history.jsonl），並移除有本機證據的殘留項目。
-  const targets = await codexGlobalTargets(paths, threadIds, true);
-  for (const file of paths.globalStateFiles ?? []) await rewriteGlobalState(file, targets, inventory);
-  await rewriteGlobalDatabase(paths.globalStateDatabase, targets, inventory);
-  await deleteCodexDatabaseRows(paths, threadIds, inventory);
+  return { text, value };
 }
 
 async function collectCodexRollouts(home: string): Promise<string[]> {
-  const root = path.join(home, ".codex");
+  const root = providerRoot(home, "codex");
   const files: string[] = [];
   const budget = createPathWalkBudget();
   const visit = async (parts: string[]): Promise<void> => {
@@ -300,7 +293,7 @@ async function collectCodexRollouts(home: string): Promise<string[]> {
     for await (const entry of readDirectoryBounded(directory, budget, parts.length - 1)) {
       if (entry.isDirectory()) await visit([...parts, entry.name]);
       else if (entry.isSymbolicLink()) throw new Error(`Codex rollout storage contains a symbolic link: ${path.join(directory, entry.name)}`);
-      else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      else if (entry.isFile() && isCodexRolloutName(entry.name)) {
         const file = path.join(directory, entry.name);
         const rollout = await validateCodexRolloutPath(file, home);
         if (rollout.status !== "valid") {
@@ -325,29 +318,30 @@ async function deleteStateRows(
   if (threadIds.length === 0) return;
   await assertMetadataTargetUnchanged(file, inventory);
   transact(file, (database) => {
+    const lookup = database.prepare("SELECT rollout_path FROM threads WHERE id = ?");
+    const children = prepareCodexDeletes(database, codexDatabaseSchemas.stateDatabase.tables.filter((table) => table.name !== "threads"));
+    const removeRollout = tableExists(database, "rollout_migration_skipped_rollouts")
+      ? database.prepare("DELETE FROM rollout_migration_skipped_rollouts WHERE rollout_path = ?") : undefined;
+    const removeThread = database.prepare("DELETE FROM threads WHERE id = ?");
     for (const threadId of threadIds) {
-      let rolloutPath: string | undefined;
-      const row = database.prepare("SELECT rollout_path FROM threads WHERE id = ?")
-        .get(threadId) as { rollout_path?: unknown } | undefined;
-      if (typeof row?.rollout_path === "string") rolloutPath = row.rollout_path;
-      for (const table of codexDatabaseSchemas.stateDatabase.tables) {
-        if (table.name !== "threads") deleteCodexTableRows(database, table, [threadId]);
-      }
-      if (rolloutPath) {
-        deleteExact(database, "rollout_migration_skipped_rollouts", "rollout_path", rolloutPath);
-      }
-      deleteExact(database, "threads", "id", threadId);
+      const rollout = lookup.get(threadId)?.rollout_path;
+      for (const remove of children) remove(threadId);
+      if (typeof rollout === "string" && rollout) removeRollout?.run(rollout);
+      removeThread.run(threadId);
     }
     // 封存副本及沒有 threads 主列的 rollout 也有可確認的遷移紀錄。
-    for (const rollout of rolloutPaths) deleteExact(database, "rollout_migration_skipped_rollouts", "rollout_path", rollout);
+    for (const rollout of rolloutPaths) removeRollout?.run(rollout);
   }, (database) => selectStateRows(database, threadIds, rolloutPaths));
 }
 
 function selectStateRows(database: DatabaseSync, threadIds: string[], rolloutPaths: string[] = []): ReturnType<SqliteSelection> {
   const ids = new Set(threadIds);
-  const rollouts = new Set([...rolloutPaths, ...(database.prepare("SELECT id, rollout_path FROM threads").all())
-    .filter((row) => typeof row.id === "string" && ids.has(row.id)).map((row) => row.rollout_path)
-    .filter((value) => typeof value === "string" && value.length > 0)]);
+  const rollouts = new Set(rolloutPaths);
+  const rows = database.prepare("SELECT id, rollout_path FROM threads");
+  rows.setReadBigInts(true);
+  for (const { id, rollout_path: rollout } of rows.iterate()) {
+    if (typeof id === "string" && ids.has(id) && typeof rollout === "string" && rollout) rollouts.add(rollout);
+  }
   const selected = selectCodexRows(codexDatabaseSchemas.stateDatabase, threadIds);
   return (table, row) => table === "rollout_migration_skipped_rollouts"
     ? typeof row.rollout_path === "string" && rollouts.has(row.rollout_path) : selected(table, row);
@@ -390,25 +384,32 @@ async function deleteCodexRows(
   if (!file || !(await pathExists(file)) || threadIds.length === 0) return;
   await assertMetadataTargetUnchanged(file, inventory);
   transact(file, (database) => {
-    for (const table of schema.tables) deleteCodexTableRows(database, table, threadIds);
+    for (const remove of prepareCodexDeletes(database, schema.tables)) {
+      for (const id of threadIds) remove(id);
+    }
   }, () => selectCodexRows(schema, threadIds));
 }
 
-function deleteCodexTableRows(database: DatabaseSync, table: CodexTableSchema, ids: string[]): void {
-  if (table.idColumns.length === 0 || !tableExists(database, table.name)) return;
-  const columns = columnNames(database, table.name);
-  if (codexRequiredColumns(table).some((column) => !columns.has(column))) return;
-  const host = table.host && columns.has(table.host) ? table.host : undefined;
-  const condition = table.idColumns.map((column) => `${quote(column)} = ?`).join(" OR ");
-  const scope = `${host ? ` AND ${codexLocalHostSql(host)}` : ""}${table.jobKind ? " AND kind = 'memory_stage1'" : ""}`;
-  const statement = database.prepare(`DELETE FROM ${quote(table.name)} WHERE (${condition})${scope}`);
-  for (const id of ids) statement.run(...table.idColumns.map(() => id));
+function prepareCodexDeletes(database: DatabaseSync, tables: CodexTableSchema[]): Array<(id: string) => void> {
+  const deletes: Array<(id: string) => void> = [];
+  const existing = new Set(tableNames(database));
+  for (const table of tables) {
+    if (!table.idColumns.length || !existing.has(table.name)) continue;
+    const columns = columnNames(database, table.name);
+    if (codexRequiredColumns(table).some((column) => !columns.has(column))) continue;
+    const condition = table.idColumns.map((column) => `${quote(column)} = ?`).join(" OR ");
+    const scope = codexScopeSql(table, columns);
+    const statement = database.prepare(`DELETE FROM ${quote(table.name)} WHERE (${condition})${scope}`);
+    deletes.push((id) => { statement.run(...table.idColumns.map(() => id)); });
+  }
+  return deletes;
 }
 
 function selectCodexRows(schema: CodexDatabaseSchema, threadIds: string[]): ReturnType<SqliteSelection> {
   const ids = new Set(threadIds);
+  const tables = new Map(schema.tables.map((table) => [table.name, table]));
   return (name, row) => {
-    const table = schema.tables.find((table) => table.name === name);
+    const table = tables.get(name);
     if (!table || !table.idColumns.some((column) => typeof row[column] === "string" && ids.has(row[column] as string))) {
       return false;
     }
@@ -442,25 +443,13 @@ function withCodexTransaction(file: string, operation: (database: DatabaseSync) 
   }
 }
 
-function deleteExact(
-  database: DatabaseSync,
-  table: string,
-  column: string,
-  value: string
-): void {
-  if (!tableExists(database, table) || !columnNames(database, table).has(column)) return;
-  database.prepare(`DELETE FROM ${quote(table)} WHERE ${quote(column)} = ?`).run(value);
-}
-
 async function rewriteGlobalState(
   file: string,
   targets: CodexTargets,
   inventory?: MetadataInventory
 ): Promise<void> {
   if (!(await pathExists(file))) return;
-  const text = await readMetadataText(file);
-  const value: unknown = JSON.parse(text);
-  if (!isRecord(value)) throw new Error(`Unrecognized Codex global state: ${file}`);
+  const { text, value } = await readGlobalJson(file);
   // 併入本檔 membership（已由 codexGlobalTargets 併入時結果不變）。
   const scoped = membershipKey in value ? addMembership(targets, value[membershipKey]) : targets;
   const [rewritten, changed] = transformCodexGlobalJson(value, scoped);
@@ -527,11 +516,12 @@ function transformLegacyKey(key: typeof codexGlobalThreadKeys[number], current: 
   const { ids } = targets;
   switch (key) {
     case "electron-thread-read-state-v1":
-      // 新結構 { version, unreadByIdentity } 與資料庫相同；舊結構以 host 為鍵。
-      if (isRecord(current) && "unreadByIdentity" in current) return transformCodexSetting(key, current, targets, key);
-    // falls through
     case "app-server-migrated-pinned-thread-ids-by-host": {
       if (!isRecord(current)) throw globalFieldError(key);
+      // 新結構 { version, unreadByIdentity } 與資料庫相同；舊結構以 host 為鍵。
+      if (key === "electron-thread-read-state-v1" && "unreadByIdentity" in current) {
+        return transformCodexSetting(key, current, targets, key);
+      }
       const hostOutput: Record<string, unknown> = { ...current };
       let hostChanged = false;
       for (const [host, hostValue] of Object.entries(current)) {
@@ -638,13 +628,6 @@ function codexSettingName(key: string): string | undefined {
   return name;
 }
 
-async function validateGlobalDatabase(file: string | undefined): Promise<void> {
-  if (!file || !(await pathExists(file))) return;
-  const database = new DatabaseSync(file, { readOnly: true });
-  try { planCodexSettings(database, file, noCodexTargets); }
-  finally { database.close(); }
-}
-
 const membershipKey = "thread-project-membership-host-ids";
 
 // 併入一份 membership：非本機 host 的 ID 列為遠端並自清除集合排除；整批清除時本機 host 的 ID 併入清除集合。
@@ -661,33 +644,34 @@ function addMembership(targets: CodexTargets, value: unknown): CodexTargets {
   return { ...targets, ids, remote };
 }
 
-// 在任何寫入前一次讀取資料庫與所有舊 JSON（含 .bak）：先以 membership 聯集決定 ids 與 remote，
-// 再掃描每個 atom 儲存區彙整 client 參照的遠端與相反證據。預演與正式寫入各自從其檔案重算。
+// 預演與正式寫入各自驗證所有來源。沿用這輪驗證的資料來判定遠端歸屬，寫入時仍重新讀取。
 async function codexGlobalTargets(paths: CodexPlanPaths, threadIds: string[], bulk: boolean): Promise<CodexTargets> {
   const memberships: unknown[] = [];
   const stores: ReadonlyMap<string, unknown>[] = [];
-  const file = paths.globalStateDatabase;
-  if (file && await pathExists(file)) {
-    const database = new DatabaseSync(file, { readOnly: true });
-    try {
-      for (const [scope, rows] of readCodexSettings(database, file)) {
-        if (scope === "global") {
-          const membership = rows.get(membershipKey);
-          if (membership) memberships.push(membership.parsed);
-        } else stores.push(new Map([...rows].map(([key, row]) => [key, row.parsed])));
-      }
-    } finally { database.close(); }
-  }
   for (const legacy of paths.globalStateFiles ?? []) {
     if (!(await pathExists(legacy))) continue;
-    const value: unknown = JSON.parse(await readMetadataText(legacy));
-    if (!isRecord(value)) throw new Error(`Unrecognized Codex global state: ${legacy}`);
+    const { value } = await readGlobalJson(legacy);
+    transformCodexGlobalJson(value, noCodexTargets);
     if (membershipKey in value) memberships.push(value[membershipKey]);
     for (const [key, atoms] of Object.entries(value)) {
       if (key !== "electron-persisted-atom-state" && !codexAtomScope.test(key)) continue;
       if (!isRecord(atoms)) throw globalFieldError(key);
       stores.push(new Map(Object.entries(atoms)));
     }
+  }
+  const file = paths.globalStateDatabase;
+  if (file && await pathExists(file)) {
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      const scopes = readCodexSettings(database, file);
+      planCodexSettings(scopes, noCodexTargets);
+      for (const [scope, rows] of scopes) {
+        if (scope === "global") {
+          const membership = rows.get(membershipKey);
+          if (membership) memberships.push(membership.parsed);
+        } else stores.push(parsedValues(rows));
+      }
+    } finally { database.close(); }
   }
   let targets: CodexTargets = { ...noCodexTargets, ids: new Set(threadIds), bulk };
   for (const membership of memberships) targets = addMembership(targets, membership);
@@ -704,7 +688,7 @@ async function rewriteGlobalDatabase(
   if (!file || !(await pathExists(file)) || (targets.ids.size === 0 && !targets.bulk)) return;
   await assertMetadataTargetUnchanged(file, inventory);
   withCodexTransaction(file, (database) => {
-    const changes = planCodexSettings(database, file, targets);
+    const changes = planCodexSettings(readCodexSettings(database, file), targets);
     if (!changes.length) return;
     const id = (scope: unknown, key: unknown): string => `${String(scope)}\0${String(key)}`;
     const planned = new Map(changes.map((change) => [id(change.scope, change.key), change]));
@@ -738,15 +722,23 @@ function isAtomScope(scope: string): boolean {
   return scope === "atom" || codexAtomScope.test(scope);
 }
 
-// 讀出 global 與 atom scope 的已知鍵並解析 JSON；其他 scope 與未知鍵不讀取。
-function readCodexSettings(database: DatabaseSync, file: string): Map<string, Map<string, CodexSettingRow>> {
+type CodexSettings = Map<string, Map<string, CodexSettingRow>>;
+
+function parsedValues(rows: Map<string, CodexSettingRow>): Map<string, unknown> {
+  return new Map([...rows].map(([key, row]) => [key, row.parsed]));
+}
+
+// 僅解析已知範圍內的設定值，其他欄位可能含有超出安全整數範圍的數字。
+function readCodexSettings(database: DatabaseSync, file: string): CodexSettings {
   if (!tableExists(database, "settings")) throw new Error(`Codex metadata is missing required table settings: ${file}`);
   const columns = columnNames(database, "settings");
   for (const column of ["scope", "key", "value"]) {
     if (!columns.has(column)) throw new Error(`Codex metadata settings is missing required column ${column}: ${file}`);
   }
   const scopes = new Map<string, Map<string, CodexSettingRow>>();
-  for (const row of database.prepare("SELECT scope, key, value FROM settings").all()) {
+  const query = database.prepare("SELECT scope, key, value FROM settings");
+  query.setReadBigInts(true);
+  for (const row of query.iterate()) {
     const { scope, key } = row;
     if (typeof scope !== "string" || typeof key !== "string") continue;
     const known = scope === "global" ? codexSettingName(key) !== undefined : isAtomScope(scope) && isCodexAtomKey(key);
@@ -760,14 +752,14 @@ function readCodexSettings(database: DatabaseSync, file: string): Map<string, Ma
     let parsed: unknown;
     try { parsed = JSON.parse(raw); }
     catch { throw globalFieldError(key); }
+    assertUniqueKeys(raw, "Codex setting", file);
     rows.set(key, { raw, parsed });
   }
   return scopes;
 }
 
 // 驗證已知鍵並計算改寫與刪除；ids 為空且非整批時僅驗證。
-function planCodexSettings(database: DatabaseSync, file: string, targets: CodexTargets): CodexSettingChange[] {
-  const scopes = readCodexSettings(database, file);
+function planCodexSettings(scopes: CodexSettings, targets: CodexTargets): CodexSettingChange[] {
   // membership 指向遠端 host 的 thread 不屬於本機，所有鍵都保留其參照。
   const membership = scopes.get("global")?.get(membershipKey);
   const local = membership ? addMembership(targets, membership.parsed) : targets;
@@ -785,7 +777,7 @@ function planCodexSettings(database: DatabaseSync, file: string, targets: CodexT
       }
       continue;
     }
-    const plan = planCodexAtoms(new Map([...rows].map(([key, row]) => [key, row.parsed])), local);
+    const plan = planCodexAtoms(parsedValues(rows), local);
     for (const key of plan.deleted) changes.push({ scope, key, value: rows.get(key)!.raw });
     for (const [key, next] of plan.replaced) rewrite(scope, key, rows.get(key)!, next);
   }

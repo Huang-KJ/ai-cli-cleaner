@@ -1,8 +1,7 @@
+import { isRecord } from "../fs/json.js";
 import { assertConversationId } from "./types.js";
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+export { isRecord };
 
 export function antigravityHistoryId(value: unknown): string | undefined {
   if (!isRecord(value)) throw new Error("Antigravity history row must be an object.");
@@ -43,10 +42,15 @@ export function firstDate(record: Record<string, unknown>, keys: string[]): stri
   return undefined;
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 export function cleanTitle(title: string | undefined, fallback: string): string {
   const cleaned = title?.replace(/\s+/g, " ").trim();
   if (!cleaned) return fallback;
-  return cleaned.length > 64 ? `${cleaned.slice(0, 61)}...` : cleaned;
+  if (cleaned.length <= 64) return cleaned;
+  // 保留原有長度上限，截斷點若在組合字或 emoji 內就退回該字開頭。
+  const end = graphemes.segment(cleaned).containing(61)!.index;
+  return `${cleaned.slice(0, end)}...`;
 }
 
 export function toError(error: unknown): Error {

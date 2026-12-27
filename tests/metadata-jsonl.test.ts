@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { JSONL_LIMITS, readJsonlLines, rewriteJsonl, validateJsonl } from "../src/conversations/metadata-jsonl.js";
+import { JSONL_LIMITS, readJsonlForDiscovery, readJsonlLines, rewriteJsonl, validateJsonl } from "../src/conversations/metadata-jsonl.js";
 import { fixtureTemp, fixtureTrash } from "./helpers/fixture-trash.js";
 
 const homes: string[] = [];
@@ -32,6 +32,18 @@ it("preserves UTF-8 split between chunks, CRLF and the exact byte limit with or 
 });
 
 describe.each(["Codex", "Antigravity"])("%s strict JSONL filtering", (label) => {
+  it("keeps valid discovery rows after invalid UTF-8 and reports the first format error", async () => {
+    const file = await fixture(Buffer.concat([
+      Buffer.from('{"id":"before"}\n{"id":1}\n{"id":"'), Buffer.from([0xff]), Buffer.from('"}\n{"id":"after"}\n')
+    ]));
+    const ids: string[] = [];
+    await expect(readJsonlForDiscovery(file, label, (row) => {
+      if (typeof row.id !== "string") throw new Error("Invalid ID");
+      ids.push(row.id);
+    })).rejects.toThrow(/invalid UTF-8.*line 3/i);
+    expect(ids).toEqual(["before", "after"]);
+  });
+
   it("visits parsed objects once and reports the first ID error after checking the entire format", async () => {
     const file = await fixture('{"id":"ok"}\n \n{"id":1}\n{"id":2}\n');
     const inspect = vi.fn((row: Record<string, unknown>) => {
