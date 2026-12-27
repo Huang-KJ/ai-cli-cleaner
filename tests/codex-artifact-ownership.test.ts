@@ -14,6 +14,26 @@ afterEach(async () => {
 });
 
 describe("Codex artifact ownership", () => {
+  it("keeps the root rollout and history when deleting a child in the same session", async () => {
+    const item = await makeHome(["root", "child"]);
+    const root = item.rollouts.get("root")!;
+    const child = item.rollouts.get("child")!;
+    const payload = { id: "child", session_id: "root", parent_thread_id: "root" };
+    await fs.writeFile(child.path, JSON.stringify({ type: "session_meta", payload }) + "\n");
+
+    const discovery = await discoverConversations(["codex"], { home: item.home });
+    expect(discovery.warnings).toEqual([]);
+    const selected = discovery.conversations.find(({ id }) => id === "child")!;
+    expect(selected.dataPaths).toContain(child.path);
+    const result = await deleteConversations([selected], {
+      home: item.home, checkOpenPaths: closed, trash: movingTrash(item.home, [])
+    });
+    expect(result.failures).toEqual([]);
+    await expect(fs.lstat(child.path)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(root.path, "utf8")).toBe(root.text);
+    expect(await fs.readFile(item.paths.historyFile!, "utf8")).toBe('{"session_id":"root","text":"synthetic history for root"}\n');
+  });
+
   it.each(["memories_1.sqlite", "memories_v2_1.sqlite"])(
     "refuses a dotted ID known only through preserved %s without changing memory bytes", async (name) => {
       const item = await makeHome(["alpha"]);

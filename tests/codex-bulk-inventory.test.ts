@@ -81,9 +81,29 @@ describe("Codex bulk residual inventory", () => {
     expect(JSON.parse(await fs.readFile(fixture.global, "utf8"))["pinned-thread-ids"]).toEqual(["nested", "remote-only"]);
   });
 
+  it("uses the child thread for bulk cleanup without claiming its root session or parent", async () => {
+    const fixture = await makeFixture();
+    const file = path.join(fixture.root, "sessions", "rollout-selected.jsonl");
+    await fs.mkdir(path.dirname(file));
+    const payload = { id: "selected", session_id: "nested", parent_thread_id: "remote-only" };
+    await fs.writeFile(file, JSON.stringify({ type: "session_meta", payload }) + "\n");
+    const plan = await prepareClean(["codex"], { home: fixture.home, checkOpenPaths: closed, trash: fixture.move });
+    await expect(artifacts.validateCodexRolloutPath(file, fixture.home, "nested")).resolves.toMatchObject({
+      status: "invalid", reason: expect.stringMatching(/does not match the conversation ID/)
+    });
+    expect((await plan.execute()).failures).toEqual([]);
+    await expect(fs.lstat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(JSON.parse(await fs.readFile(fixture.global, "utf8"))["pinned-thread-ids"]).toEqual(["nested", "remote-only"]);
+  });
+
   it.each([
     ["duplicate ID", Buffer.from('{"payload":{"id":"other","id":"selected"}}'), /duplicate keys/i],
     ["conflicting IDs", Buffer.from('{"payload":{"id":"selected","thread_id":"other"}}'), /IDs.*match/i],
+    ["conflicting thread IDs", Buffer.from('{"type":"session_meta","payload":{"id":"selected","thread_id":"other","session_id":"other"}}'), /IDs.*match/i],
+    ["only a root ID", Buffer.from('{"type":"session_meta","payload":{"session_id":"nested"}}'), /missing a complete conversation ID/i],
+    ["invalid root ID", Buffer.from('{"type":"session_meta","payload":{"id":"selected","session_id":17}}'), /ID/i],
+    ["malformed root ID", Buffer.from('{"type":"session_meta","payload":{"id":"selected","session_id":"../SYNTHETIC_PRIVATE_BODY"}}'), /ID/i],
+    ["ambiguous untyped IDs", Buffer.from('{"payload":{"id":"selected","session_id":"other"}}'), /IDs.*match/i],
     ["invalid UTF-8", Buffer.concat([Buffer.from('{"id":"selected","cwd":"'), Buffer.from([255]), Buffer.from('"}')]), /invalid UTF-8/i],
     ["malformed JSON", Buffer.from("SYNTHETIC_PRIVATE_BODY"), /invalid.*JSON/i]
   ] as const)("does not accept a rollout header with %s or echo its contents", async (_kind, contents, reason) => {

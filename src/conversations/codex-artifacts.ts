@@ -138,10 +138,18 @@ async function readCodexRolloutHeader(file: string): Promise<CodexRolloutHeader>
   const value = parseMetadataJson(line, "Codex rollout header", file);
   if (!isRecord(value)) return {};
   const payload = isRecord(value.payload) ? value.payload : value;
-  const ids = ["id", "session_id", "thread_id"].map((key) => payload[key]).filter((id) => id !== undefined);
+  // session_meta 的 session_id 指向根對話，子對話的 rollout 仍歸自己的執行緒所有。
+  const sessionMeta = value.type === "session_meta";
+  if (sessionMeta && payload.session_id !== undefined) {
+    if (typeof payload.session_id !== "string") throw new Error("Codex session ID must be a string.");
+    try { assertConversationId(payload.session_id); }
+    catch { throw new Error("Invalid Codex session ID."); }
+  }
+  const fields = sessionMeta ? ["id", "thread_id"] : ["id", "session_id", "thread_id"];
+  const ids = fields.map((key) => payload[key]).filter((id) => id !== undefined);
   if (new Set(ids).size > 1) throw new Error("Codex rollout conversation IDs do not match.");
   return {
-    id: firstString(payload, ["id", "session_id", "thread_id"]),
+    id: firstString(payload, fields),
     workspace: firstString(payload, ["cwd", "workspace"]),
     updatedAt: firstDate(payload, ["timestamp", "updated_at", "created_at"]) ??
       firstDate(value, ["timestamp"])
