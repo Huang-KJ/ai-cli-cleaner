@@ -62,7 +62,7 @@
     "prepack": "npm run check"
   },
   "dependencies": {
-    "@inquirer/core": "^12.1.2",
+    "@inquirer/core": "^14.0.1",
     "commander": "^15.1.0",
     "fast-string-width": "^3.0.2"
   },
